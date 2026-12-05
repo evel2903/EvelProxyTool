@@ -84,19 +84,22 @@ pub(super) async fn launch_antigravity_desktop(
     }
     let executable =
         find_antigravity_app_executable(home).ok_or("Antigravity desktop was not found")?;
-    let route = RouteConfig {
-        port,
-        key: key.to_owned(),
-        model: model.to_owned(),
-    };
     // Verify CPA/key/model before creating a session or opening the desktop.
-    let available = fetch_agent_models(port, key).await?;
+    let mut available = fetch_agent_models(port, key).await?;
     if !available.iter().any(|candidate| candidate.name == model) {
         return Err(
             "The applied Antigravity model is no longer available in CPA; refresh and apply again"
                 .to_owned(),
         );
     }
+    // The applied model is listed first in the desktop's model picker.
+    available.sort_by_key(|candidate| candidate.name != model);
+    let route = RouteConfig {
+        port,
+        key: key.to_owned(),
+        model: model.to_owned(),
+        models: available,
+    };
     let mut session = DESKTOP_SESSION.lock().await;
     if let Some(active) = session.as_mut() {
         if active
@@ -117,7 +120,7 @@ pub(super) async fn launch_antigravity_desktop(
         return Err("Close Antigravity desktop after saving your work, then launch it from EvelProxyTool so the proxy connection takes effect".to_owned());
     }
     let bridge = Bridge::start(route).await?;
-    let mut command = desktop_command(&executable, &bridge.endpoint);
+    let mut command = desktop_command(&executable, &bridge.endpoint, &bridge.gemini_key);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -130,11 +133,15 @@ pub(super) async fn launch_antigravity_desktop(
     Ok(())
 }
 
-fn desktop_command(executable: &Path, endpoint: &str) -> Command {
+fn desktop_command(executable: &Path, endpoint: &str, gemini_key: &str) -> Command {
     let mut command = Command::new(executable);
     // Native code reads this variable before constructing its Cloud Code client.
     // No binary/ASAR patch and no global environment change are needed.
     command.env("CLOUD_CODE_URL", endpoint);
+    // Picker entries added by the bridge use `gemini-api://`, which the
+    // desktop sends to its Gemini API client: point that at the bridge too.
+    command.env("GOOGLE_GEMINI_BASE_URL", endpoint);
+    command.env("GEMINI_API_KEY", gemini_key);
     command
 }
 
@@ -169,15 +176,22 @@ mod tests {
     #[test]
     fn desktop_command_uses_native_endpoint_without_cli_or_api_key_arguments() {
         let executable = Path::new("test-only-antigravity.exe");
-        let command = desktop_command(executable, "http://127.0.0.1:1234/test-session");
+        let command =
+            desktop_command(executable, "http://127.0.0.1:1234/test-session", "session-key");
         assert_eq!(command.get_program(), executable.as_os_str());
         assert_eq!(command.get_args().count(), 0);
-        let variables: Vec<_> = command.get_envs().collect();
-        assert_eq!(variables.len(), 1);
-        assert_eq!(variables[0].0, "CLOUD_CODE_URL");
+        let mut variables: Vec<_> = command
+            .get_envs()
+            .map(|(name, value)| (name.to_str().unwrap(), value.unwrap().to_str().unwrap()))
+            .collect();
+        variables.sort();
         assert_eq!(
-            variables[0].1.unwrap(),
-            "http://127.0.0.1:1234/test-session"
+            variables,
+            [
+                ("CLOUD_CODE_URL", "http://127.0.0.1:1234/test-session"),
+                ("GEMINI_API_KEY", "session-key"),
+                ("GOOGLE_GEMINI_BASE_URL", "http://127.0.0.1:1234/test-session"),
+            ]
         );
     }
     #[test]

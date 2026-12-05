@@ -66,11 +66,20 @@ async fn mock_server(
     }
 }
 
+fn option(name: &str, context_window: Option<u64>) -> AgentModelOption {
+    AgentModelOption {
+        name: name.to_owned(),
+        alias: None,
+        is_alias: false,
+        context_window,
+    }
+}
 fn route(port: u16) -> RouteConfig {
     RouteConfig {
         port,
         key: "synthetic-cpa-key".to_owned(),
         model: "gemini-test-high".to_owned(),
+        models: vec![option("gpt-test", None)],
     }
 }
 fn client() -> reqwest::Client {
@@ -508,4 +517,165 @@ async fn antigravity_bridge_drop_closes_its_listener() {
     })
     .await;
     assert!(stopped.is_ok());
+}
+
+#[test]
+fn antigravity_bridge_adds_cpa_models_to_desktop_catalog() {
+    let models = [
+        option("gpt-test", Some(200_000)),
+        option("bad/id", None),
+        option("gpt-image-test", None),
+        option("claude-test", None),
+    ];
+    let mut doc = json!({
+        "models": {
+            "native": {"model": "MODEL_PLACEHOLDER_M334"},
+            "MODEL_PLACEHOLDER_M335": {"model": "NATIVE"},
+        },
+        "groupedModels": {"native": {"displayName": "Native"}},
+        "agentModelSorts": [{"displayName": "Agent", "groups": [
+            {"displayName": "Other", "modelIds": ["other"]},
+            {"displayName": "Recommended", "modelIds": ["native"]},
+        ]}],
+    });
+    inject_catalog(&mut doc, &models);
+    let gpt = &doc["models"]["byom/gpt-test-high"];
+    assert_eq!(gpt["model"], "MODEL_PLACEHOLDER_M336");
+    assert_eq!(gpt["modelUrl"], "gemini-api://gpt-test");
+    assert_eq!(gpt["displayName"], "gpt-test (Evel)");
+    assert_eq!(gpt["maxTokens"], 240_000);
+    assert_eq!(doc["models"]["byom/claude-test-high"]["model"], "MODEL_PLACEHOLDER_M337");
+    assert_eq!(doc["models"].as_object().unwrap().len(), 4);
+    assert_eq!(doc["groupedModels"]["byom/gpt-test"]["defaultThinkingSuffix"], "high");
+    assert_eq!(
+        doc["agentModelSorts"][0]["groups"][1]["modelIds"],
+        json!(["native", "byom/gpt-test-high", "byom/claude-test-high"])
+    );
+    assert_eq!(doc["agentModelSorts"][0]["groups"][0]["modelIds"], json!(["other"]));
+    let once = doc.clone();
+    inject_catalog(&mut doc, &models);
+    assert_eq!(doc, once);
+
+    // Desktop 2.38: the Recommended sort holds one unnamed group.
+    let mut doc = json!({"models": {}, "agentModelSorts": [
+        {"displayName": "Recommended", "groups": [{"modelIds": ["native-high"]}]}]});
+    inject_catalog(&mut doc, &models);
+    assert_eq!(
+        doc["agentModelSorts"],
+        json!([{"displayName": "Recommended", "groups": [{"modelIds":
+            ["native-high", "byom/gpt-test-high", "byom/claude-test-high"]}]}])
+    );
+
+    let mut doc = json!({"models": {}});
+    inject_catalog(&mut doc, &models);
+    assert!(doc.get("groupedModels").is_none());
+    assert_eq!(
+        doc["agentModelSorts"],
+        json!([{"displayName": "Recommended", "groups": [{"displayName": "Recommended",
+            "modelIds": ["byom/gpt-test-high", "byom/claude-test-high"]}]}])
+    );
+
+    let full: serde_json::Map<String, Value> = (334..366)
+        .map(|n| (format!("n{n}"), json!({"model": format!("MODEL_PLACEHOLDER_M{n}")})))
+        .collect();
+    for mut doc in [json!({"models": full}), json!({"models": []}), json!([])] {
+        let before = doc.clone();
+        inject_catalog(&mut doc, &models);
+        assert_eq!(doc, before);
+    }
+}
+
+#[tokio::test]
+async fn antigravity_bridge_catalog_response_offers_cpa_models() {
+    let google = mock_server(StatusCode::OK, "application/json", br#"{"models":{}}"#.to_vec()).await;
+    let bridge =
+        Bridge::start_with_google(route(8317), format!("http://127.0.0.1:{}", google.port))
+            .await
+            .unwrap();
+    let catalog: Value = client()
+        .post(format!("{}/v1internal:fetchAvailableModels", bridge.endpoint))
+        .bearer_auth("synthetic-google-token")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog["models"]["byom/gpt-test-high"]["modelUrl"], "gemini-api://gpt-test");
+}
+
+#[tokio::test]
+async fn antigravity_bridge_gemini_api_route_uses_the_picked_cpa_model() {
+    let call = json!({"candidates":[{"content":{"role":"model","parts":[
+        {"functionCall":{"name":"read_fixture","args":{}}}]},"finishReason":"STOP"}]});
+    let sse = mock_server(
+        StatusCode::OK,
+        "text/event-stream",
+        format!("data: {call}\n\n").into_bytes(),
+    )
+    .await;
+    let bridge = Bridge::start(route(sse.port)).await.unwrap();
+    let input = json!({"contents":[{"role":"user","parts":[{"text":"Chào"}]}]});
+    let response = client()
+        .post(format!(
+            "{}/v1beta/models/gpt-test:streamGenerateContent?alt=sse",
+            bridge.endpoint
+        ))
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = response.text().await.unwrap();
+    let event: Value = serde_json::from_str(text.split_once("data: ").unwrap().1.trim()).unwrap();
+    let mut expected = call.clone();
+    expected["candidates"][0]["content"]["parts"][0]["thoughtSignature"] = json!(SKIP_SIGNATURE);
+    assert_eq!(event, expected);
+    {
+        let requests = sse.requests.lock().unwrap();
+        assert_eq!(
+            requests[0].path,
+            "/v1beta/models/gpt-test:streamGenerateContent?alt=sse"
+        );
+        assert_eq!(requests[0].body, input);
+        assert_eq!(requests[0].headers["x-goog-api-key"], "synthetic-cpa-key");
+    }
+    assert_eq!(bridge.stats().completed_responses, 1);
+
+    // A client that drops the base path authenticates with the session key.
+    let json_mock = mock_server(
+        StatusCode::OK,
+        "application/json",
+        completion().to_string().into_bytes(),
+    )
+    .await;
+    bridge.update(route(json_mock.port)).unwrap();
+    let root = bridge.endpoint.rsplit_once('/').unwrap().0;
+    let response = client()
+        .post(format!("{root}/v1beta/models/gpt-test:generateContent"))
+        .header("x-goog-api-key", &bridge.gemini_key)
+        .json(&input)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.json::<Value>().await.unwrap(), completion());
+
+    for (url, key, expected) in [
+        (format!("{root}/v1beta/models/gpt-test:generateContent"), "", StatusCode::NOT_FOUND),
+        (format!("{root}/v1beta/models/gpt-test:generateContent"), "wrong", StatusCode::NOT_FOUND),
+        (format!("{root}/v1internal:generateContent"), bridge.gemini_key.as_str(), StatusCode::NOT_FOUND),
+        (format!("{}/v1beta/models/gemini-test-high:generateContent", bridge.endpoint), "", StatusCode::NOT_FOUND),
+        (format!("{}/v1beta/models/..%2Fx:generateContent", bridge.endpoint), "", StatusCode::NOT_FOUND),
+    ] {
+        let response = client()
+            .post(url)
+            .header("x-goog-api-key", key)
+            .json(&input)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    assert_eq!(json_mock.requests.lock().unwrap().len(), 1);
 }

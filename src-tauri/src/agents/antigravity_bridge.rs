@@ -1,6 +1,9 @@
 //! Loopback adapter for the desktop's Cloud Code transport.
 //! Account/login calls retain Google's authentication; inference uses CPA only.
+//! CPA models are also added to the desktop's model picker as `gemini-api://`
+//! entries, which the desktop calls through `GOOGLE_GEMINI_BASE_URL`.
 
+use crate::AgentModelOption;
 use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{Request, State},
@@ -10,6 +13,7 @@ use axum::{
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::{
+    collections::HashSet,
     io,
     sync::{Arc, Mutex},
     time::Duration,
@@ -20,22 +24,33 @@ use tokio_util::sync::CancellationToken;
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const MAX_EVENT: usize = 4 * 1024 * 1024;
 const GOOGLE_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
+// base64("skip_thought_signature_validator"): Gemini's accepted bypass value.
+// Non-Gemini CPA models return tool calls without a signature.
+const SKIP_SIGNATURE: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
+// ponytail: CPA reports no output limit; fixed values, per-model limits if CPA exposes them.
+const DEFAULT_CONTEXT: u64 = 128_000;
+const MAX_OUTPUT: u64 = 32_768;
 
 #[derive(Clone)]
 pub(super) struct RouteConfig {
     pub port: u16,
     pub key: String,
     pub model: String,
+    /// CPA models offered in the desktop's model picker.
+    pub models: Vec<AgentModelOption>,
 }
 
 pub(super) struct Bridge {
     pub endpoint: String,
+    /// Value for the desktop's `GEMINI_API_KEY`; authorizes Gemini API calls.
+    pub gemini_key: String,
     state: Arc<BridgeState>,
     stop: CancellationToken,
 }
 
 struct BridgeState {
     prefix: String,
+    gemini_key: String,
     route: Mutex<RouteConfig>,
     local: reqwest::Client,
     google: reqwest::Client,
@@ -63,13 +78,8 @@ impl Bridge {
         validate_route(&route)?;
         let mut secret = [0u8; 24];
         getrandom::fill(&mut secret).map_err(|_| "Unable to create desktop bridge session")?;
-        let prefix = format!(
-            "/{}/",
-            secret
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
+        let gemini_key: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+        let prefix = format!("/{gemini_key}/");
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| "Unable to bind Antigravity desktop bridge")?;
@@ -90,6 +100,7 @@ impl Bridge {
             .map_err(|_| "Unable to initialize desktop account transport")?;
         let state = Arc::new(BridgeState {
             prefix: prefix.clone(),
+            gemini_key: gemini_key.clone(),
             route: Mutex::new(route),
             local,
             google,
@@ -111,6 +122,7 @@ impl Bridge {
         });
         Ok(Self {
             endpoint: format!("http://{address}{}", prefix.trim_end_matches('/')),
+            gemini_key,
             state,
             stop,
         })
@@ -145,17 +157,19 @@ fn validate_route(route: &RouteConfig) -> Result<(), String> {
     if route.port == 0 || route.key.trim().is_empty() || route.key.chars().any(char::is_control) {
         return Err("Invalid CPA connection settings".to_owned());
     }
-    if route.model.is_empty()
-        || route.model.len() > 200
-        || !route
-            .model
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-        || !route.model.as_bytes()[0].is_ascii_alphanumeric()
-    {
+    if !valid_model_id(&route.model) {
         return Err("Unsupported Antigravity model identifier".to_owned());
     }
     Ok(())
+}
+
+fn valid_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= 200
+        && model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && model.as_bytes()[0].is_ascii_alphanumeric()
 }
 
 impl BridgeState {
@@ -238,9 +252,22 @@ async fn handle(State(state): State<Arc<BridgeState>>, request: Request) -> Resp
     if request.headers().contains_key(header::ORIGIN) {
         return error(StatusCode::FORBIDDEN, "Browser requests are not accepted");
     }
-    let Some(path) = request.uri().path().strip_prefix(&state.prefix) else {
-        return error(StatusCode::NOT_FOUND, "Unknown desktop bridge session");
+    let raw_path = request.uri().path();
+    let (path, via_key) = match raw_path.strip_prefix(&state.prefix) {
+        Some(path) => (path, false),
+        // A Gemini API client may drop the base URL's path; its API key, the
+        // same session secret, then authenticates the request.
+        None if gemini_key_matches(&request, &state.gemini_key) => {
+            (raw_path.trim_start_matches('/'), true)
+        }
+        None => return error(StatusCode::NOT_FOUND, "Unknown desktop bridge session"),
     };
+    if let Some((model, action)) = gemini_route(path) {
+        return handle_gemini(state, request, model, action).await;
+    }
+    if via_key {
+        return error(StatusCode::NOT_FOUND, "Unknown desktop bridge session");
+    }
     // The desktop also fetches its plugin catalog using REST collection routes.
     // Keep these read-only requests on Google's authenticated control plane.
     let collection = matches!(
@@ -290,15 +317,9 @@ async fn handle(State(state): State<Arc<BridgeState>>, request: Request) -> Resp
         return error(StatusCode::BAD_REQUEST, "Unsupported Cloud Code query");
     }
     let (parts, body) = request.into_parts();
-    let bytes = match tokio::time::timeout(Duration::from_secs(30), to_bytes(body, MAX_BODY)).await
-    {
-        Ok(Ok(bytes)) => bytes,
-        _ => {
-            return error(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Request body is too large or incomplete",
-            )
-        }
+    let bytes = match read_body(body).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
     };
     if !inference {
         let Some(auth) = parts.headers.get(header::AUTHORIZATION) else {
@@ -342,7 +363,27 @@ async fn handle(State(state): State<Arc<BridgeState>>, request: Request) -> Resp
                 upstream = upstream.header(name, value);
             }
         }
-        return forward_control(state, upstream).await;
+        let response = forward_control(state.clone(), upstream).await;
+        if method != "fetchAvailableModels" || !response.status().is_success() {
+            return response;
+        }
+        let models = match state.route.lock() {
+            Ok(route) => route.models.clone(),
+            Err(_) => return response,
+        };
+        let (parts, body) = response.into_parts();
+        let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+            return error(StatusCode::BAD_GATEWAY, "Upstream response is incomplete");
+        };
+        // Unrecognized catalogs pass through unchanged.
+        let body = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(mut doc) => {
+                inject_catalog(&mut doc, &models);
+                Body::from(doc.to_string())
+            }
+            Err(_) => Body::from(bytes),
+        };
+        return Response::from_parts(parts, body);
     }
     let route = match state.route.lock() {
         Ok(route) => route.clone(),
@@ -357,11 +398,61 @@ async fn handle(State(state): State<Arc<BridgeState>>, request: Request) -> Resp
         Ok(body) => body,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
+    let model = route.model.clone();
+    infer(state, route, model, method, body, true).await
+}
+
+/// Direct Gemini API calls for the CPA models added to the desktop's picker.
+async fn handle_gemini(
+    state: Arc<BridgeState>,
+    request: Request,
+    model: String,
+    action: String,
+) -> Response<Body> {
+    if request.method() != Method::POST {
+        return error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Unexpected Gemini API HTTP method",
+        );
+    }
+    let route = match state.route.lock() {
+        Ok(route) => route.clone(),
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Desktop route is unavailable",
+            )
+        }
+    };
+    if !valid_model_id(&model) || !route.models.iter().any(|m| m.name == model) {
+        state.fail("Desktop requested a model EvelProxyTool does not offer");
+        return error(StatusCode::NOT_FOUND, "Model is not offered by EvelProxyTool");
+    }
+    let bytes = match read_body(request.into_body()).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let body = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(body) if body.is_object() => body,
+        _ => return error(StatusCode::BAD_REQUEST, "Invalid Gemini API JSON"),
+    };
+    infer(state, route, model, action, body, false).await
+}
+
+/// Sends a Gemini request to CPA. `wrap` restores the Cloud Code `response`
+/// envelope; direct Gemini API callers get CPA's bare responses.
+async fn infer(
+    state: Arc<BridgeState>,
+    route: RouteConfig,
+    model: String,
+    method: String,
+    body: Value,
+    wrap: bool,
+) -> Response<Body> {
     let stream = method == "streamGenerateContent";
     let url = format!(
-        "http://127.0.0.1:{}/v1beta/models/{}:{method}{}",
+        "http://127.0.0.1:{}/v1beta/models/{model}:{method}{}",
         route.port,
-        route.model,
         if stream { "?alt=sse" } else { "" }
     );
     // Never copy the incoming Google OAuth token, project, cookies or headers
@@ -401,7 +492,7 @@ async fn handle(State(state): State<Arc<BridgeState>>, request: Request) -> Resp
         }
         let mut upstream = response.bytes_stream();
         let output = async_stream::try_stream! {
-            let mut decoder = SseDecoder::default();
+            let mut decoder = SseDecoder { bare: !wrap, ..SseDecoder::default() };
             let mut finished = false;
             loop {
                 let next = tokio::select! {
@@ -446,7 +537,7 @@ async fn handle(State(state): State<Arc<BridgeState>>, request: Request) -> Resp
                 .and_then(Value::as_u64)
                 .map(|_| v.clone())
         } else {
-            wrap_response(v).ok()
+            adapt_response(v, wrap).ok()
         }
     });
     match response {
@@ -532,6 +623,177 @@ fn terminal_response(value: &Value) -> bool {
             })
 }
 
+/// Validates a CPA Gemini response, signs its tool calls, and restores the
+/// Cloud Code `response` envelope when `wrap` is set.
+fn adapt_response(value: Value, wrap: bool) -> Result<Value, &'static str> {
+    let mut value = wrap_response(value)?;
+    if value.get("error").is_some() {
+        return Ok(value);
+    }
+    if let Some(candidates) = value["response"]
+        .get_mut("candidates")
+        .and_then(Value::as_array_mut)
+    {
+        let parts = candidates
+            .iter_mut()
+            .filter_map(|c| c.pointer_mut("/content/parts").and_then(Value::as_array_mut))
+            .flatten();
+        for part in parts {
+            if part.get("functionCall").is_some() && part.get("thoughtSignature").is_none() {
+                part["thoughtSignature"] = json!(SKIP_SIGNATURE);
+            }
+        }
+    }
+    Ok(if wrap { value } else { value["response"].take() })
+}
+
+/// `[v1beta/]models/{model}:{action}` from the desktop's Gemini API client.
+fn gemini_route(path: &str) -> Option<(String, String)> {
+    let path = path
+        .strip_prefix("v1beta/")
+        .or_else(|| path.strip_prefix("v1/"))
+        .unwrap_or(path);
+    let (model, action) = path.strip_prefix("models/")?.rsplit_once(':')?;
+    matches!(
+        action,
+        "generateContent" | "streamGenerateContent" | "countTokens"
+    )
+    .then(|| (model.to_owned(), action.to_owned()))
+}
+
+fn gemini_key_matches(request: &Request, key: &str) -> bool {
+    request
+        .headers()
+        .get("x-goog-api-key")
+        .is_some_and(|value| value.as_bytes() == key.as_bytes())
+        || request.uri().query().is_some_and(|query| {
+            query
+                .split('&')
+                .any(|pair| pair.strip_prefix("key=") == Some(key))
+        })
+}
+
+async fn read_body(body: Body) -> Result<Bytes, Response<Body>> {
+    match tokio::time::timeout(Duration::from_secs(30), to_bytes(body, MAX_BODY)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        _ => Err(error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Request body is too large or incomplete",
+        )),
+    }
+}
+
+/// Adds CPA models to the desktop catalog in unused placeholder slots. Their
+/// `gemini-api://` URL makes the desktop call them through
+/// `GOOGLE_GEMINI_BASE_URL`, which is this bridge.
+fn inject_catalog(doc: &mut Value, models: &[AgentModelOption]) {
+    let Some(catalog) = doc.get("models").and_then(Value::as_object) else {
+        return;
+    };
+    let used: HashSet<String> = catalog
+        .iter()
+        .flat_map(|(key, entry)| {
+            [Some(key.as_str()), entry.get("model").and_then(Value::as_str)]
+        })
+        .flatten()
+        .map(str::to_owned)
+        .collect();
+    let mut slots = (334..366)
+        .map(|n| format!("MODEL_PLACEHOLDER_M{n}"))
+        .filter(|slot| !used.contains(slot));
+    let grouped = doc
+        .get("groupedModels")
+        .and_then(Value::as_object)
+        .is_some_and(|groups| !groups.is_empty());
+    let mut added = Vec::new();
+    // ponytail: name-based filter for image-only models; use CPA capabilities if it reports them.
+    let chat_models = models
+        .iter()
+        .filter(|m| valid_model_id(&m.name) && !m.name.contains("image"));
+    for model in chat_models {
+        // Grouped catalogs list families of `{base}-{thinking suffix}` keys.
+        let base = format!("byom/{}", model.name);
+        let key = format!("{base}-high");
+        if doc["models"].get(&key).is_some()
+            || (grouped && doc["groupedModels"].get(&base).is_some())
+        {
+            continue;
+        }
+        let Some(slot) = slots.next() else { break };
+        let name = format!("{} (Evel)", model.name);
+        let context = model.context_window.unwrap_or(DEFAULT_CONTEXT);
+        doc["models"][key.as_str()] = json!({
+            "model": slot,
+            "displayName": name,
+            "modelUrl": format!("gemini-api://{}", model.name),
+            "maxTokens": context + MAX_OUTPUT.max(40_000),
+            "maxOutputTokens": MAX_OUTPUT,
+            "recommended": true,
+            "supportsThinking": true,
+            "supportsThoughtCirculation": true,
+            "supportsImages": true,
+            "supportsVideo": false,
+            "supportsPdf": false,
+            "supportedMimeTypes": {"text/plain": true, "image/png": true, "image/jpeg": true, "image/webp": true},
+            "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+            "modelProvider": "MODEL_PROVIDER_GOOGLE",
+            "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
+            "quotaInfo": {"remainingFraction": 1.0},
+            "thinkingLevel": 3,
+        });
+        if grouped {
+            doc["groupedModels"][base.as_str()] = json!({
+                "displayName": name,
+                "defaultThinkingSuffix": "high",
+                "supportedThinkingLevels": [{"thinkingSuffix": "high", "thinkingDisplayName": "High"}],
+            });
+        }
+        added.push(Value::String(key));
+    }
+    if added.is_empty() {
+        return;
+    }
+    if !doc.get("agentModelSorts").is_some_and(Value::is_array) {
+        doc["agentModelSorts"] = json!([]);
+    }
+    let sorts = doc["agentModelSorts"].as_array_mut().unwrap();
+    let recommended = |entry: &Value| {
+        entry
+            .get("name")
+            .or_else(|| entry.get("displayName"))
+            .and_then(Value::as_str)
+            == Some("Recommended")
+    };
+    // A group named "Recommended", else the first model list of the
+    // "Recommended" sort: the desktop (2.38) leaves that group unnamed.
+    let found = sorts.iter().enumerate().find_map(|(i, sort)| {
+        let groups = sort.get("groups")?.as_array()?;
+        groups
+            .iter()
+            .position(|group| recommended(group))
+            .or_else(|| {
+                recommended(sort)
+                    .then(|| groups.iter().position(|g| g.get("modelIds").is_some_and(Value::is_array)))
+                    .flatten()
+            })
+            .map(|j| (i, j))
+    });
+    if let Some((i, j)) = found {
+        let group = &mut sorts[i]["groups"][j];
+        if !group.get("modelIds").is_some_and(Value::is_array) {
+            group["modelIds"] = json!([]);
+        }
+        let ids = group["modelIds"].as_array_mut().unwrap();
+        for key in added {
+            if !ids.contains(&key) {
+                ids.push(key);
+            }
+        }
+        return;
+    }
+    sorts.push(json!({"displayName": "Recommended", "groups": [{"displayName": "Recommended", "modelIds": added}]}));
+}
+
 async fn forward_control(
     state: Arc<BridgeState>,
     request: reqwest::RequestBuilder,
@@ -588,6 +850,8 @@ struct SseDecoder {
     pending: Vec<u8>,
     event: Vec<String>,
     event_bytes: usize,
+    /// Emit bare Gemini events instead of Cloud Code `response` envelopes.
+    bare: bool,
 }
 struct SseEvent {
     bytes: Vec<u8>,
@@ -648,7 +912,7 @@ impl SseDecoder {
         }
         let raw: Value = serde_json::from_str(&data.join("\n"))
             .map_err(|_| io::Error::other("Invalid CPA stream event"))?;
-        let wrapped = wrap_response(raw).map_err(io::Error::other)?;
+        let wrapped = adapt_response(raw, !self.bare).map_err(io::Error::other)?;
         if wrapped.get("error").is_some() {
             return Err(io::Error::other("CPA returned a streaming error"));
         }
