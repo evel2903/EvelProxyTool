@@ -30,6 +30,11 @@ const SKIP_SIGNATURE: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 // ponytail: CPA reports no output limit; fixed values, per-model limits if CPA exposes them.
 const DEFAULT_CONTEXT: u64 = 128_000;
 const MAX_OUTPUT: u64 = 32_768;
+/// Thinking levels offered per CPA model: (CPA level, label, desktop level).
+const EFFORTS: [(&str, &str, u8); 3] = [("low", "Low", 1), ("medium", "Medium", 2), ("high", "High", 3)];
+/// Picker URLs are `gemini-api://{model}__{level}`: only characters that
+/// survive any URL handling. CPA receives `{model}({level})`.
+const EFFORT_SEPARATOR: &str = "__";
 
 #[derive(Clone)]
 pub(super) struct RouteConfig {
@@ -424,10 +429,18 @@ async fn handle_gemini(
             )
         }
     };
-    if !valid_model_id(&model) || !route.models.iter().any(|m| m.name == model) {
+    let (id, effort) = match model.rsplit_once(EFFORT_SEPARATOR) {
+        Some((id, effort)) if EFFORTS.iter().any(|(e, ..)| *e == effort) => (id, Some(effort)),
+        _ => (model.as_str(), None),
+    };
+    if !valid_model_id(id) || !route.models.iter().any(|m| m.name == id) {
         state.fail("Desktop requested a model EvelProxyTool does not offer");
         return error(StatusCode::NOT_FOUND, "Model is not offered by EvelProxyTool");
     }
+    let model = match effort {
+        Some(effort) => format!("{id}({effort})"),
+        None => id.to_owned(),
+    };
     let bytes = match read_body(request.into_body()).await {
         Ok(bytes) => bytes,
         Err(response) => return response,
@@ -700,7 +713,9 @@ fn inject_catalog(doc: &mut Value, models: &[AgentModelOption]) {
         .collect();
     let mut slots = (334..366)
         .map(|n| format!("MODEL_PLACEHOLDER_M{n}"))
-        .filter(|slot| !used.contains(slot));
+        .filter(|slot| !used.contains(slot))
+        .collect::<Vec<_>>()
+        .into_iter();
     let grouped = doc
         .get("groupedModels")
         .and_then(Value::as_object)
@@ -711,44 +726,53 @@ fn inject_catalog(doc: &mut Value, models: &[AgentModelOption]) {
         .iter()
         .filter(|m| valid_model_id(&m.name) && !m.name.contains("image"));
     for model in chat_models {
-        // Grouped catalogs list families of `{base}-{thinking suffix}` keys.
+        // Grouped catalogs list families of `{base}-{thinking suffix}` keys;
+        // each thinking level takes its own placeholder slot.
         let base = format!("byom/{}", model.name);
-        let key = format!("{base}-high");
-        if doc["models"].get(&key).is_some()
+        if doc["models"].get(format!("{base}-medium")).is_some()
             || (grouped && doc["groupedModels"].get(&base).is_some())
         {
             continue;
         }
-        let Some(slot) = slots.next() else { break };
+        if slots.len() < EFFORTS.len() {
+            break;
+        }
         let name = format!("{} (Evel)", model.name);
         let context = model.context_window.unwrap_or(DEFAULT_CONTEXT);
-        doc["models"][key.as_str()] = json!({
-            "model": slot,
-            "displayName": name,
-            "modelUrl": format!("gemini-api://{}", model.name),
-            "maxTokens": context + MAX_OUTPUT.max(40_000),
-            "maxOutputTokens": MAX_OUTPUT,
-            "recommended": true,
-            "supportsThinking": true,
-            "supportsThoughtCirculation": true,
-            "supportsImages": true,
-            "supportsVideo": false,
-            "supportsPdf": false,
-            "supportedMimeTypes": {"text/plain": true, "image/png": true, "image/jpeg": true, "image/webp": true},
-            "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
-            "modelProvider": "MODEL_PROVIDER_GOOGLE",
-            "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
-            "quotaInfo": {"remainingFraction": 1.0},
-            "thinkingLevel": 3,
-        });
+        for (effort, label, level) in EFFORTS {
+            let key = format!("{base}-{effort}");
+            doc["models"][key.as_str()] = json!({
+                "model": slots.next(),
+                "displayName": format!("{name} ({label})"),
+                "modelUrl": format!("gemini-api://{}{EFFORT_SEPARATOR}{effort}", model.name),
+                "maxTokens": context + MAX_OUTPUT.max(40_000),
+                "maxOutputTokens": MAX_OUTPUT,
+                "recommended": true,
+                "supportsThinking": true,
+                "supportsThoughtCirculation": true,
+                "supportsImages": true,
+                "supportsVideo": false,
+                "supportsPdf": false,
+                "supportedMimeTypes": {"text/plain": true, "image/png": true, "image/jpeg": true, "image/webp": true},
+                "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+                "modelProvider": "MODEL_PROVIDER_GOOGLE",
+                "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
+                "quotaInfo": {"remainingFraction": 1.0},
+                "thinkingLevel": level,
+            });
+            added.push(Value::String(key));
+        }
         if grouped {
+            let levels: Vec<Value> = EFFORTS
+                .iter()
+                .map(|(effort, label, _)| json!({"thinkingSuffix": effort, "thinkingDisplayName": label}))
+                .collect();
             doc["groupedModels"][base.as_str()] = json!({
                 "displayName": name,
-                "defaultThinkingSuffix": "high",
-                "supportedThinkingLevels": [{"thinkingSuffix": "high", "thinkingDisplayName": "High"}],
+                "defaultThinkingSuffix": "medium",
+                "supportedThinkingLevels": levels,
             });
         }
-        added.push(Value::String(key));
     }
     if added.is_empty() {
         return;

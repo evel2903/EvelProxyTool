@@ -540,16 +540,20 @@ fn antigravity_bridge_adds_cpa_models_to_desktop_catalog() {
     });
     inject_catalog(&mut doc, &models);
     let gpt = &doc["models"]["byom/gpt-test-high"];
-    assert_eq!(gpt["model"], "MODEL_PLACEHOLDER_M336");
-    assert_eq!(gpt["modelUrl"], "gemini-api://gpt-test");
-    assert_eq!(gpt["displayName"], "gpt-test (Evel)");
+    assert_eq!(gpt["model"], "MODEL_PLACEHOLDER_M338");
+    assert_eq!(gpt["modelUrl"], "gemini-api://gpt-test__high");
+    assert_eq!(gpt["displayName"], "gpt-test (Evel) (High)");
+    assert_eq!(gpt["thinkingLevel"], 3);
+    assert_eq!(doc["models"]["byom/gpt-test-low"]["model"], "MODEL_PLACEHOLDER_M336");
     assert_eq!(gpt["maxTokens"], 240_000);
-    assert_eq!(doc["models"]["byom/claude-test-high"]["model"], "MODEL_PLACEHOLDER_M337");
-    assert_eq!(doc["models"].as_object().unwrap().len(), 4);
-    assert_eq!(doc["groupedModels"]["byom/gpt-test"]["defaultThinkingSuffix"], "high");
+    assert_eq!(doc["models"]["byom/claude-test-low"]["model"], "MODEL_PLACEHOLDER_M339");
+    assert_eq!(doc["models"].as_object().unwrap().len(), 8);
+    assert_eq!(doc["groupedModels"]["byom/gpt-test"]["defaultThinkingSuffix"], "medium");
+    assert_eq!(doc["groupedModels"]["byom/gpt-test"]["supportedThinkingLevels"][0],
+        json!({"thinkingSuffix": "low", "thinkingDisplayName": "Low"}));
     assert_eq!(
         doc["agentModelSorts"][0]["groups"][1]["modelIds"],
-        json!(["native", "byom/gpt-test-high", "byom/claude-test-high"])
+        json!(["native", "byom/gpt-test-low", "byom/gpt-test-medium", "byom/gpt-test-high", "byom/claude-test-low", "byom/claude-test-medium", "byom/claude-test-high"])
     );
     assert_eq!(doc["agentModelSorts"][0]["groups"][0]["modelIds"], json!(["other"]));
     let once = doc.clone();
@@ -563,7 +567,7 @@ fn antigravity_bridge_adds_cpa_models_to_desktop_catalog() {
     assert_eq!(
         doc["agentModelSorts"],
         json!([{"displayName": "Recommended", "groups": [{"modelIds":
-            ["native-high", "byom/gpt-test-high", "byom/claude-test-high"]}]}])
+            ["native-high", "byom/gpt-test-low", "byom/gpt-test-medium", "byom/gpt-test-high", "byom/claude-test-low", "byom/claude-test-medium", "byom/claude-test-high"]}]}])
     );
 
     let mut doc = json!({"models": {}});
@@ -572,7 +576,7 @@ fn antigravity_bridge_adds_cpa_models_to_desktop_catalog() {
     assert_eq!(
         doc["agentModelSorts"],
         json!([{"displayName": "Recommended", "groups": [{"displayName": "Recommended",
-            "modelIds": ["byom/gpt-test-high", "byom/claude-test-high"]}]}])
+            "modelIds": ["byom/gpt-test-low", "byom/gpt-test-medium", "byom/gpt-test-high", "byom/claude-test-low", "byom/claude-test-medium", "byom/claude-test-high"]}]}])
     );
 
     let full: serde_json::Map<String, Value> = (334..366)
@@ -602,7 +606,7 @@ async fn antigravity_bridge_catalog_response_offers_cpa_models() {
         .json()
         .await
         .unwrap();
-    assert_eq!(catalog["models"]["byom/gpt-test-high"]["modelUrl"], "gemini-api://gpt-test");
+    assert_eq!(catalog["models"]["byom/gpt-test-high"]["modelUrl"], "gemini-api://gpt-test__high");
 }
 
 #[tokio::test]
@@ -619,7 +623,7 @@ async fn antigravity_bridge_gemini_api_route_uses_the_picked_cpa_model() {
     let input = json!({"contents":[{"role":"user","parts":[{"text":"Chào"}]}]});
     let response = client()
         .post(format!(
-            "{}/v1beta/models/gpt-test:streamGenerateContent?alt=sse",
+            "{}/v1beta/models/gpt-test__high:streamGenerateContent?alt=sse",
             bridge.endpoint
         ))
         .json(&input)
@@ -636,7 +640,7 @@ async fn antigravity_bridge_gemini_api_route_uses_the_picked_cpa_model() {
         let requests = sse.requests.lock().unwrap();
         assert_eq!(
             requests[0].path,
-            "/v1beta/models/gpt-test:streamGenerateContent?alt=sse"
+            "/v1beta/models/gpt-test(high):streamGenerateContent?alt=sse"
         );
         assert_eq!(requests[0].body, input);
         assert_eq!(requests[0].headers["x-goog-api-key"], "synthetic-cpa-key");
@@ -664,6 +668,7 @@ async fn antigravity_bridge_gemini_api_route_uses_the_picked_cpa_model() {
     for (url, key, expected) in [
         (format!("{root}/v1beta/models/gpt-test:generateContent"), "", StatusCode::NOT_FOUND),
         (format!("{root}/v1beta/models/gpt-test:generateContent"), "wrong", StatusCode::NOT_FOUND),
+        (format!("{}/v1beta/models/gpt-test__extreme:generateContent", bridge.endpoint), "", StatusCode::NOT_FOUND),
         (format!("{root}/v1internal:generateContent"), bridge.gemini_key.as_str(), StatusCode::NOT_FOUND),
         (format!("{}/v1beta/models/gemini-test-high:generateContent", bridge.endpoint), "", StatusCode::NOT_FOUND),
         (format!("{}/v1beta/models/..%2Fx:generateContent", bridge.endpoint), "", StatusCode::NOT_FOUND),
