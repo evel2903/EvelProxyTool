@@ -90,6 +90,8 @@ fn speed_alias_adds_fast_service_tier_and_removes_only_its_rule() {
 
     assert!(rendered.contains("alias: gpt-5.6-sol-fast"), "{rendered}");
     assert!(rendered.contains("service_tier: priority"), "{rendered}");
+    assert!(rendered.contains("protocol: openai-response"), "{rendered}");
+    assert!(rendered.contains("from-protocol: responses"), "{rendered}");
     assert!(!rendered.contains("reasoning.effort: fast"), "{rendered}");
     assert_eq!(
         speed_aliases_from_yaml(&rendered).unwrap(),
@@ -254,4 +256,143 @@ fn thinking_alias_supports_codex_api_model_entries() {
     let entries = thinking_aliases_from_yaml(&rendered).unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].kind, "codex-api");
+}
+
+#[test]
+fn thinking_alias_supports_claude_gemini_antigravity_and_other_platforms() {
+    let input = "\
+claude-api-key:
+  - api-key: claude-key
+    models:
+      - name: claude-sonnet-4-6
+gemini-api-key:
+  - api-key: gemini-key
+    models:
+      - name: gemini-2.5-pro
+";
+    let oauth_definitions = vec![
+        (
+            "claude",
+            vec![CodexModelDefinition {
+                id: "claude-opus-4-7".to_string(),
+                display_name: Some("Claude Opus 4.7".to_string()),
+                description: None,
+                context_window: None,
+                reasoning_levels: vec!["low".to_string(), "high".to_string()],
+                supports_tools: None,
+            }],
+        ),
+        (
+            "antigravity",
+            vec![CodexModelDefinition {
+                id: "gemini-3.1-pro".to_string(),
+                display_name: Some("Gemini 3.1 Pro".to_string()),
+                description: None,
+                context_window: None,
+                reasoning_levels: Vec::new(),
+                supports_tools: None,
+            }],
+        ),
+        (
+            "xai",
+            vec![CodexModelDefinition {
+                id: "grok-4".to_string(),
+                display_name: Some("Grok 4".to_string()),
+                description: None,
+                context_window: None,
+                reasoning_levels: Vec::new(),
+                supports_tools: None,
+            }],
+        ),
+    ];
+    let available = test_agent_models(&[
+        "claude-sonnet-4-6",
+        "gemini-2.5-pro",
+        "claude-opus-4-7",
+        "gemini-3.1-pro",
+        "grok-4",
+    ]);
+    let sources =
+        resolved_thinking_alias_sources_for_channels(input, &oauth_definitions, &available)
+            .unwrap();
+
+    // Claude OAuth source exposes full Claude efforts and writes output_config.effort / thinking.type.
+    let claude_oauth = sources
+        .iter()
+        .find(|s| s.source.kind == "claude-oauth" && s.source.model == "claude-opus-4-7")
+        .expect("claude-oauth source");
+    assert_eq!(
+        claude_oauth.source.supported_efforts,
+        ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    let yaml = add_model_alias_to_yaml(input, claude_oauth, "opus-max", "max", false).unwrap();
+    assert!(yaml.contains("oauth-model-alias:"), "{yaml}");
+    assert!(yaml.contains("protocol: claude"), "{yaml}");
+    assert!(yaml.contains("output_config.effort: max"), "{yaml}");
+
+    let yaml = add_model_alias_to_yaml(&yaml, claude_oauth, "opus-off", "none", false).unwrap();
+    assert!(yaml.contains("thinking.type: disabled"), "{yaml}");
+
+    // Gemini API source writes generationConfig.thinkingConfig.thinkingLevel / thinkingBudget.
+    let gemini_api = sources
+        .iter()
+        .find(|s| s.source.kind == "gemini-api" && s.source.model == "gemini-2.5-pro")
+        .expect("gemini-api source");
+    let yaml =
+        add_model_alias_to_yaml(&yaml, gemini_api, "gemini-high", "high", false).unwrap();
+    assert!(yaml.contains("protocol: gemini"), "{yaml}");
+    assert!(
+        yaml.contains("generationConfig.thinkingConfig.thinkingLevel: high"),
+        "{yaml}"
+    );
+    let yaml = add_model_alias_to_yaml(&yaml, gemini_api, "gemini-off", "none", false).unwrap();
+    assert!(
+        yaml.contains("generationConfig.thinkingConfig.thinkingBudget: 0"),
+        "{yaml}"
+    );
+
+    // Antigravity OAuth source writes request.generationConfig.thinkingConfig.thinkingLevel.
+    let ag_oauth = sources
+        .iter()
+        .find(|s| s.source.kind == "antigravity-oauth" && s.source.model == "gemini-3.1-pro")
+        .expect("antigravity-oauth source");
+    let yaml = add_model_alias_to_yaml(&yaml, ag_oauth, "ag-xhigh", "xhigh", false).unwrap();
+    assert!(yaml.contains("protocol: antigravity"), "{yaml}");
+    assert!(
+        yaml.contains("request.generationConfig.thinkingConfig.thinkingLevel: xhigh"),
+        "{yaml}"
+    );
+
+    // xAI OAuth source writes reasoning.effort with protocol xai.
+    let xai_oauth = sources
+        .iter()
+        .find(|s| s.source.kind == "xai-oauth" && s.source.model == "grok-4")
+        .expect("xai-oauth source");
+    let yaml = add_model_alias_to_yaml(&yaml, xai_oauth, "grok-high", "high", false).unwrap();
+    assert!(yaml.contains("protocol: xai"), "{yaml}");
+
+    let entries = thinking_aliases_from_yaml(&yaml).unwrap();
+    let find_entry = |alias: &str| entries.iter().find(|e| e.alias == alias).unwrap();
+    assert_eq!(find_entry("opus-max").kind, "claude-oauth");
+    assert_eq!(find_entry("opus-max").effort.as_deref(), Some("max"));
+    assert_eq!(find_entry("opus-off").effort.as_deref(), Some("none"));
+    assert_eq!(find_entry("gemini-high").kind, "gemini-api");
+    assert_eq!(find_entry("gemini-high").effort.as_deref(), Some("high"));
+    assert_eq!(find_entry("gemini-off").effort.as_deref(), Some("none"));
+    assert_eq!(find_entry("ag-xhigh").kind, "antigravity-oauth");
+    assert_eq!(find_entry("ag-xhigh").effort.as_deref(), Some("xhigh"));
+    assert_eq!(find_entry("grok-high").kind, "xai-oauth");
+    assert_eq!(find_entry("grok-high").effort.as_deref(), Some("high"));
+
+    // Deleting each platform alias cleans both model entry and payload override.
+    let cleaned = remove_thinking_alias_from_yaml(&yaml, "opus-off").unwrap();
+    let cleaned = remove_thinking_alias_from_yaml(&cleaned, "gemini-off").unwrap();
+    let cleaned = remove_thinking_alias_from_yaml(&cleaned, "ag-xhigh").unwrap();
+    let cleaned = remove_thinking_alias_from_yaml(&cleaned, "grok-high").unwrap();
+    assert!(!cleaned.contains("opus-off"), "{cleaned}");
+    assert!(!cleaned.contains("gemini-off"), "{cleaned}");
+    assert!(!cleaned.contains("ag-xhigh"), "{cleaned}");
+    assert!(!cleaned.contains("grok-high"), "{cleaned}");
+    assert!(cleaned.contains("opus-max"), "{cleaned}");
+    assert!(cleaned.contains("gemini-high"), "{cleaned}");
 }

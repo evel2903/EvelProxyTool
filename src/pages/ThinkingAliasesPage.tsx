@@ -20,7 +20,15 @@ import {
 } from 'lucide-react';
 import { getCurrentLocale, translate, useI18n } from '../i18n';
 
-type PresetThinkingEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+type PresetThinkingEffort =
+  | 'none'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
 
 type ThinkingAliasEntry = {
   sourceModel: string;
@@ -49,6 +57,7 @@ type ThinkingAliasSource = {
   provider: string;
   kind: string;
   protocol: string;
+  supportedEfforts?: string[];
 };
 
 type ModelAliasSource = ThinkingAliasSource & {
@@ -57,11 +66,14 @@ type ModelAliasSource = ThinkingAliasSource & {
 };
 
 const effortOptions = [
+  { value: 'none', labelKey: 'aliases.effortLabel.off', hintKey: 'aliases.effort.off' },
+  { value: 'minimal', labelKey: 'aliases.effortLabel.minimal', hintKey: 'aliases.effort.minimal' },
   { value: 'low', labelKey: 'aliases.effortLabel.low', hintKey: 'aliases.effort.low' },
   { value: 'medium', labelKey: 'aliases.effortLabel.medium', hintKey: 'aliases.effort.medium' },
   { value: 'high', labelKey: 'aliases.effortLabel.high', hintKey: 'aliases.effort.high' },
   { value: 'xhigh', labelKey: 'aliases.effortLabel.xhigh', hintKey: 'aliases.effort.xhigh' },
   { value: 'max', labelKey: 'aliases.effortLabel.max', hintKey: 'aliases.effort.max' },
+  { value: 'ultra', labelKey: 'aliases.effortLabel.ultra', hintKey: 'aliases.effort.ultra' },
 ] as const satisfies ReadonlyArray<{ value: PresetThinkingEffort; labelKey: string; hintKey: string }>;
 
 export const combineModelAliasEntries = (
@@ -146,8 +158,44 @@ export const uniqueModelAlias = (
 export const thinkingAliasSourceKindLabel = (kind: string) => {
   if (kind === 'codex-oauth') return 'Codex OAuth';
   if (kind === 'codex-api') return 'Codex API';
+  if (kind === 'claude-oauth') return 'Claude OAuth';
+  if (kind === 'claude-api') return 'Claude API';
+  if (kind === 'antigravity-oauth') return 'Antigravity OAuth';
+  if (kind === 'gemini-api') return 'Gemini API';
+  if (kind === 'aistudio-oauth') return 'AI Studio OAuth';
+  if (kind === 'vertex-oauth') return 'Vertex OAuth';
+  if (kind === 'xai-oauth') return 'xAI OAuth';
+  if (kind === 'kimi-oauth') return 'Kimi OAuth';
+  if (kind === 'meta-oauth') return 'Muse (Meta) OAuth';
+  if (kind === 'meta-api') return 'Muse (Meta) API';
   if (kind === 'openai-compatible') return translate(getCurrentLocale(), 'aliases.source.openAiCompatible');
   return translate(getCurrentLocale(), 'aliases.source.other');
+};
+
+export const thinkingAliasEffortPreview = (
+  protocol: string | undefined,
+  effort: string,
+) => {
+  const normalizedProtocol = (protocol ?? '').trim().toLowerCase();
+  const normalizedEffort = effort.trim().toLowerCase();
+  if (!normalizedEffort) return '';
+  if (normalizedProtocol === 'openai') return `reasoning_effort = ${normalizedEffort}`;
+  if (normalizedProtocol === 'claude') {
+    return normalizedEffort === 'none'
+      ? 'thinking.type = disabled'
+      : `output_config.effort = ${normalizedEffort}`;
+  }
+  if (normalizedProtocol === 'gemini') {
+    if (normalizedEffort === 'none') return 'generationConfig.thinkingConfig.thinkingBudget = 0';
+    if (normalizedEffort === 'auto') return 'generationConfig.thinkingConfig.thinkingBudget = -1';
+    return `generationConfig.thinkingConfig.thinkingLevel = ${normalizedEffort}`;
+  }
+  if (normalizedProtocol === 'antigravity') {
+    if (normalizedEffort === 'none') return 'request.generationConfig.thinkingConfig.thinkingBudget = 0';
+    if (normalizedEffort === 'auto') return 'request.generationConfig.thinkingConfig.thinkingBudget = -1';
+    return `request.generationConfig.thinkingConfig.thinkingLevel = ${normalizedEffort}`;
+  }
+  return `reasoning.effort = ${normalizedEffort}`;
 };
 
 const thinkingAliasProviderDetail = (kind: string, provider: string) => (
@@ -673,7 +721,7 @@ export function ThinkingAliasesPage() {
                 <span>{selectedSource?.model || t('aliases.notSelected')} <ArrowRight size={13} /> {alias || t('aliases.enterAlias')}</span>
                 <code>{[
                   normalizedEffort
-                    ? `${selectedSource?.protocol === 'openai' ? 'reasoning_effort' : 'reasoning.effort'} = ${normalizedEffort}`
+                    ? thinkingAliasEffortPreview(selectedSource?.protocol, normalizedEffort)
                     : '',
                   fastEnabled ? 'service_tier = priority' : '',
                 ].filter(Boolean).join(' · ') || t('aliases.notSet')}</code>

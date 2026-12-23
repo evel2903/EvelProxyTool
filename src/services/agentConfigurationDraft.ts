@@ -28,6 +28,7 @@ export type AgentModelMappings = {
   maxContextTokens?: number;
   autoCompactPct?: number;
   disableAutoCompact?: boolean;
+  effortLevel?: string | null;
 };
 
 type ResolveAgentConfigurationActionOptions = {
@@ -59,7 +60,8 @@ export const sameAgentModelMappings = (
   && Boolean(left.haiku1m) === Boolean(right.haiku1m)
   && (left.maxContextTokens ?? 200_000) === (right.maxContextTokens ?? 200_000)
   && (left.autoCompactPct ?? 90) === (right.autoCompactPct ?? 90)
-  && Boolean(left.disableAutoCompact) === Boolean(right.disableAutoCompact);
+  && Boolean(left.disableAutoCompact) === Boolean(right.disableAutoCompact)
+  && (left.effortLevel ?? '').trim().toLowerCase() === (right.effortLevel ?? '').trim().toLowerCase();
 
 export const resolveAgentModelMappingsDraftSource = <T>(
   current: T,

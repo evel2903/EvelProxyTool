@@ -569,19 +569,154 @@ pub(crate) fn append_managed_codex_oauth_model_alias(
     Ok(())
 }
 
-pub(crate) async fn fetch_codex_model_definitions(
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OauthChannelMeta {
+    pub(crate) channel: &'static str,
+    pub(crate) kind: &'static str,
+    pub(crate) provider: &'static str,
+    pub(crate) protocol: &'static str,
+    pub(crate) api_section: Option<&'static str>,
+    pub(crate) supports_fast: bool,
+}
+
+pub(crate) const OAUTH_ALIAS_CHANNELS: &[OauthChannelMeta] = &[
+    OauthChannelMeta {
+        channel: "codex",
+        kind: "codex-oauth",
+        provider: "Codex OAuth",
+        protocol: "codex",
+        api_section: Some("codex-api-key"),
+        supports_fast: true,
+    },
+    OauthChannelMeta {
+        channel: "claude",
+        kind: "claude-oauth",
+        provider: "Claude OAuth",
+        protocol: "claude",
+        api_section: Some("claude-api-key"),
+        supports_fast: false,
+    },
+    OauthChannelMeta {
+        channel: "antigravity",
+        kind: "antigravity-oauth",
+        provider: "Antigravity OAuth",
+        protocol: "antigravity",
+        api_section: None,
+        supports_fast: false,
+    },
+    OauthChannelMeta {
+        channel: "aistudio",
+        kind: "aistudio-oauth",
+        provider: "AI Studio OAuth",
+        protocol: "gemini",
+        api_section: Some("gemini-api-key"),
+        supports_fast: false,
+    },
+    OauthChannelMeta {
+        channel: "vertex",
+        kind: "vertex-oauth",
+        provider: "Vertex OAuth",
+        protocol: "gemini",
+        api_section: None,
+        supports_fast: false,
+    },
+    OauthChannelMeta {
+        channel: "xai",
+        kind: "xai-oauth",
+        provider: "xAI OAuth",
+        protocol: "xai",
+        api_section: None,
+        supports_fast: false,
+    },
+    OauthChannelMeta {
+        channel: "kimi",
+        kind: "kimi-oauth",
+        provider: "Kimi OAuth",
+        protocol: "kimi",
+        api_section: None,
+        supports_fast: false,
+    },
+    OauthChannelMeta {
+        channel: "meta",
+        kind: "meta-oauth",
+        provider: "Muse (Meta) OAuth",
+        protocol: "meta",
+        api_section: Some("meta-api-key"),
+        supports_fast: false,
+    },
+];
+
+pub(crate) const CONFIG_ALIAS_SECTIONS: &[(&str, &str, &str, &str, bool)] = &[
+    ("codex-api-key", "Codex API", "codex-api", "codex", true),
+    (
+        "openai-compatibility",
+        "OpenAI-compatible",
+        "openai-compatible",
+        "openai",
+        true,
+    ),
+    ("claude-api-key", "Claude API", "claude-api", "claude", false),
+    ("gemini-api-key", "Gemini API", "gemini-api", "gemini", false),
+    ("meta-api-key", "Muse (Meta) API", "meta-api", "meta", false),
+];
+
+pub(crate) const ALL_ALIAS_PROTOCOLS: &[&str] = &[
+    "codex",
+    "openai",
+    "claude",
+    "gemini",
+    "antigravity",
+    "xai",
+    "kimi",
+    "meta",
+];
+
+pub(crate) fn oauth_channel_meta(channel: &str) -> Option<OauthChannelMeta> {
+    OAUTH_ALIAS_CHANNELS
+        .iter()
+        .copied()
+        .find(|meta| meta.channel.eq_ignore_ascii_case(channel))
+}
+
+pub(crate) async fn fetch_oauth_model_definitions(
     config: &GuiConfigFile,
+    channel: &str,
 ) -> Result<Vec<CodexModelDefinition>, String> {
     let client = management_http_client()?;
     let response = client
-        .get(management_endpoint(config, "model-definitions/codex")?)
+        .get(management_endpoint(
+            config,
+            &format!("model-definitions/{channel}"),
+        )?)
         .header("Authorization", management_authorization(config)?)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|error| format!("Failed to read Codex OAuth model definitions: {error}"))?;
+        .map_err(|error| format!("Failed to read {channel} OAuth model definitions: {error}"))?;
     let payload = read_management_value(response).await?;
     parse_codex_model_definitions(&payload)
+}
+
+pub(crate) async fn fetch_codex_model_definitions(
+    config: &GuiConfigFile,
+) -> Result<Vec<CodexModelDefinition>, String> {
+    fetch_oauth_model_definitions(config, "codex").await
+}
+
+pub(crate) async fn fetch_all_oauth_model_definitions(
+    config: &GuiConfigFile,
+) -> Vec<(&'static str, Vec<CodexModelDefinition>)> {
+    let futures = OAUTH_ALIAS_CHANNELS.iter().map(|meta| async move {
+        let defs = fetch_oauth_model_definitions(config, meta.channel)
+            .await
+            .unwrap_or_default();
+        (meta.channel, defs)
+    });
+    futures_util::future::join_all(futures)
+        .await
+        .into_iter()
+        .filter(|(_, defs)| !defs.is_empty())
+        .collect()
 }
 
 pub(crate) fn resolved_thinking_alias_sources(
@@ -589,7 +724,8 @@ pub(crate) fn resolved_thinking_alias_sources(
     definitions: &[CodexModelDefinition],
     available_models: &[AgentModelOption],
 ) -> Result<Vec<ResolvedThinkingAliasSource>, String> {
-    resolved_alias_sources(content, definitions, available_models, true)
+    let channels = [("codex", definitions.to_vec())];
+    resolved_alias_sources_for_channels(content, &channels, available_models, true, false)
 }
 
 pub(crate) fn resolved_speed_alias_sources(
@@ -597,7 +733,8 @@ pub(crate) fn resolved_speed_alias_sources(
     definitions: &[CodexModelDefinition],
     available_models: &[AgentModelOption],
 ) -> Result<Vec<ResolvedThinkingAliasSource>, String> {
-    resolved_alias_sources(content, definitions, available_models, false)
+    let channels = [("codex", definitions.to_vec())];
+    resolved_alias_sources_for_channels(content, &channels, available_models, false, true)
 }
 
 pub(crate) fn resolved_alias_sources(
@@ -606,60 +743,133 @@ pub(crate) fn resolved_alias_sources(
     available_models: &[AgentModelOption],
     require_reasoning_levels: bool,
 ) -> Result<Vec<ResolvedThinkingAliasSource>, String> {
+    let channels = [("codex", definitions.to_vec())];
+    resolved_alias_sources_for_channels(
+        content,
+        &channels,
+        available_models,
+        require_reasoning_levels,
+        false,
+    )
+}
+
+pub(crate) fn resolved_thinking_alias_sources_for_channels(
+    content: &str,
+    oauth_definitions: &[(&str, Vec<CodexModelDefinition>)],
+    available_models: &[AgentModelOption],
+) -> Result<Vec<ResolvedThinkingAliasSource>, String> {
+    resolved_alias_sources_for_channels(content, oauth_definitions, available_models, true, false)
+}
+
+pub(crate) fn resolved_speed_alias_sources_for_channels(
+    content: &str,
+    oauth_definitions: &[(&str, Vec<CodexModelDefinition>)],
+    available_models: &[AgentModelOption],
+) -> Result<Vec<ResolvedThinkingAliasSource>, String> {
+    resolved_alias_sources_for_channels(content, oauth_definitions, available_models, false, true)
+}
+
+pub(crate) fn resolved_alias_sources_for_channels(
+    content: &str,
+    oauth_definitions: &[(&str, Vec<CodexModelDefinition>)],
+    available_models: &[AgentModelOption],
+    require_reasoning_levels: bool,
+    speed_only: bool,
+) -> Result<Vec<ResolvedThinkingAliasSource>, String> {
     let document = serde_norway::from_str::<serde_norway::Value>(content)
         .map_err(|error| format!("Failed to parse core YAML config: {error}"))?;
     let root = document
         .as_mapping()
         .ok_or_else(|| "Core config top level must be a YAML mapping".to_string())?;
     // A configured API-key model must win over a catalog entry with the same
-    // name. `model-definitions/codex` describes the OAuth channel's capabilities;
+    // name. `model-definitions/<channel>` describes the OAuth channel's capabilities;
     // it is not evidence that a model returned by /v1/models is using OAuth.
-    // Otherwise a Codex API alias would be written to oauth-model-alias, which
-    // CPA deliberately does not apply to codex-api-key credentials.
+    // Otherwise an API-key alias would be written to oauth-model-alias, which
+    // CPA deliberately does not apply to API-key credentials.
     let mut sources = Vec::new();
-    collect_config_thinking_alias_sources(
-        root,
-        "codex-api-key",
-        "Codex API",
-        "codex-api",
-        "codex",
-        available_models,
-        &mut sources,
-    )?;
-    collect_config_thinking_alias_sources(
-        root,
-        "openai-compatibility",
-        "OpenAI-compatible",
-        "openai-compatible",
-        "openai",
-        available_models,
-        &mut sources,
-    )?;
-    let configured_codex_api_models = sources
-        .iter()
-        .filter(|source| source.source.kind == "codex-api")
-        .map(|source| source.source.model.to_ascii_lowercase())
-        .collect::<std::collections::HashSet<_>>();
-    sources.extend(
-        definitions
-            .iter()
-            .filter(|definition| {
-                (!require_reasoning_levels || !definition.reasoning_levels.is_empty())
-                    && thinking_alias_model_is_available(available_models, &definition.id)
-                    && !configured_codex_api_models.contains(&definition.id.to_ascii_lowercase())
-            })
-            .map(|definition| ResolvedThinkingAliasSource {
+    for &(section, fallback_provider, kind, protocol, supports_fast) in CONFIG_ALIAS_SECTIONS {
+        if speed_only && !supports_fast {
+            continue;
+        }
+        collect_config_thinking_alias_sources(
+            root,
+            section,
+            fallback_provider,
+            kind,
+            protocol,
+            available_models,
+            &mut sources,
+        )?;
+    }
+    let mut configured_by_section: std::collections::HashMap<
+        &'static str,
+        std::collections::HashSet<String>,
+    > = std::collections::HashMap::new();
+    for source in &sources {
+        if let ThinkingAliasSourceLocation::ConfigModel { section, .. } = source.location {
+            configured_by_section
+                .entry(section)
+                .or_default()
+                .insert(source.source.model.to_ascii_lowercase());
+        }
+    }
+
+    for (channel_name, definitions) in oauth_definitions {
+        let Some(meta) = oauth_channel_meta(channel_name) else {
+            continue;
+        };
+        if speed_only && !meta.supports_fast {
+            continue;
+        }
+        let configured_api_models = meta
+            .api_section
+            .and_then(|section| configured_by_section.get(section));
+        for definition in definitions {
+            if !thinking_alias_model_is_available(available_models, &definition.id)
+                || configured_api_models
+                    .is_some_and(|set| set.contains(&definition.id.to_ascii_lowercase()))
+            {
+                continue;
+            }
+            let supported_efforts = if meta.channel == "codex" {
+                if definition.reasoning_levels.is_empty() {
+                    Vec::new()
+                } else {
+                    codex_catalog::resolve_platform_reasoning_levels(
+                        &definition.id,
+                        definition.display_name.as_deref(),
+                        Some(meta.channel),
+                        Some(&definition.reasoning_levels),
+                    )
+                }
+            } else {
+                codex_catalog::resolve_platform_reasoning_levels(
+                    &definition.id,
+                    definition.display_name.as_deref(),
+                    Some(meta.channel),
+                    (!definition.reasoning_levels.is_empty())
+                        .then_some(definition.reasoning_levels.as_slice()),
+                )
+            };
+            if require_reasoning_levels && supported_efforts.is_empty() {
+                continue;
+            }
+            sources.push(ResolvedThinkingAliasSource {
                 source: ThinkingAliasSource {
-                    id: format!("codex-oauth:{}", definition.id),
+                    id: format!("{}:{}", meta.kind, definition.id),
                     model: definition.id.clone(),
                     display_name: definition.display_name.clone(),
-                    provider: "Codex OAuth".to_string(),
-                    kind: "codex-oauth".to_string(),
-                    protocol: "codex".to_string(),
+                    provider: meta.provider.to_string(),
+                    kind: meta.kind.to_string(),
+                    protocol: meta.protocol.to_string(),
+                    supported_efforts,
                 },
-                location: ThinkingAliasSourceLocation::CodexOauth,
-            }),
-    );
+                location: ThinkingAliasSourceLocation::OauthChannel {
+                    channel: meta.channel.to_string(),
+                },
+            });
+        }
+    }
     Ok(sources)
 }
 
@@ -719,6 +929,13 @@ pub(crate) fn collect_config_thinking_alias_sources(
             {
                 continue;
             }
+            let configured_levels = configured_model_thinking_levels(model);
+            let supported_efforts = codex_catalog::resolve_platform_reasoning_levels(
+                &upstream_model,
+                display_name.as_deref(),
+                Some(protocol),
+                (!configured_levels.is_empty()).then_some(configured_levels.as_slice()),
+            );
             sources.push(ResolvedThinkingAliasSource {
                 source: ThinkingAliasSource {
                     id: format!("{section}:{provider_index}:{model_index}"),
@@ -727,6 +944,7 @@ pub(crate) fn collect_config_thinking_alias_sources(
                     provider: provider_name.clone(),
                     kind: kind.to_string(),
                     protocol: protocol.to_string(),
+                    supported_efforts,
                 },
                 location: ThinkingAliasSourceLocation::ConfigModel {
                     section,
@@ -785,6 +1003,31 @@ pub(crate) fn configured_model_identity(
     ))
 }
 
+pub(crate) fn configured_model_thinking_levels(model: &serde_norway::Value) -> Vec<String> {
+    let Some(mapping) = model.as_mapping() else {
+        return Vec::new();
+    };
+    yaml_mapping_value(mapping, "thinking")
+        .and_then(serde_norway::Value::as_mapping)
+        .and_then(|thinking| yaml_mapping_value(thinking, "levels"))
+        .and_then(serde_norway::Value::as_sequence)
+        .map(|levels| {
+            levels
+                .iter()
+                .filter_map(serde_norway::Value::as_str)
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .filter(|level| !level.is_empty())
+                .fold(Vec::new(), |mut acc, level| {
+                    if !acc.contains(&level) {
+                        acc.push(level);
+                    }
+                    acc
+                })
+        })
+        .unwrap_or_default()
+}
+
 pub(crate) fn thinking_aliases_from_yaml(content: &str) -> Result<Vec<ThinkingAliasEntry>, String> {
     let document = serde_norway::from_str::<serde_norway::Value>(content)
         .map_err(|error| format!("Failed to parse core YAML config: {error}"))?;
@@ -802,11 +1045,22 @@ pub(crate) fn thinking_aliases_from_value(
         let oauth_aliases = oauth_aliases
             .as_mapping()
             .ok_or_else(|| "oauth-model-alias must be a YAML mapping".to_string())?;
-        if let Some(codex_aliases) = yaml_mapping_value(oauth_aliases, "codex") {
-            let codex_aliases = codex_aliases
+        for (channel_key, channel_entries) in oauth_aliases {
+            let Some(channel_name) = channel_key.as_str() else {
+                continue;
+            };
+            let channel_entries = channel_entries
                 .as_sequence()
-                .ok_or_else(|| "oauth-model-alias.codex must be an array".to_string())?;
-            for entry in codex_aliases {
+                .ok_or_else(|| format!("oauth-model-alias.{channel_name} must be an array"))?;
+            let meta = oauth_channel_meta(channel_name);
+            let protocol = meta.map(|m| m.protocol).unwrap_or(channel_name);
+            let provider = meta
+                .map(|m| m.provider.to_string())
+                .unwrap_or_else(|| format!("{channel_name} OAuth"));
+            let kind = meta
+                .map(|m| m.kind.to_string())
+                .unwrap_or_else(|| format!("{channel_name}-oauth"));
+            for entry in channel_entries {
                 let Some(mapping) = entry.as_mapping() else {
                     continue;
                 };
@@ -830,32 +1084,35 @@ pub(crate) fn thinking_aliases_from_value(
                 else {
                     continue;
                 };
+                if is_managed_claude_model_alias(entry, alias) {
+                    continue;
+                }
+                let effort = find_thinking_alias_effort(root, alias, protocol);
+                if effort.is_none()
+                    && find_speed_alias_service_tier(root, alias, protocol).is_some()
+                {
+                    continue;
+                }
                 entries.push(ThinkingAliasEntry {
                     source_model: source_model.to_string(),
                     alias: alias.to_string(),
-                    effort: find_thinking_alias_effort(root, alias, "codex"),
-                    provider: "Codex OAuth".to_string(),
-                    kind: "codex-oauth".to_string(),
+                    effort,
+                    provider: provider.clone(),
+                    kind: kind.clone(),
                 });
             }
         }
     }
-    collect_config_thinking_alias_entries(
-        root,
-        "codex-api-key",
-        "Codex API",
-        "codex-api",
-        "codex",
-        &mut entries,
-    )?;
-    collect_config_thinking_alias_entries(
-        root,
-        "openai-compatibility",
-        "OpenAI-compatible",
-        "openai-compatible",
-        "openai",
-        &mut entries,
-    )?;
+    for &(section, fallback_provider, kind, protocol, _) in CONFIG_ALIAS_SECTIONS {
+        collect_config_thinking_alias_entries(
+            root,
+            section,
+            fallback_provider,
+            kind,
+            protocol,
+            &mut entries,
+        )?;
+    }
     entries.sort_by(|left, right| {
         left.provider
             .to_ascii_lowercase()
@@ -1053,6 +1310,155 @@ pub(crate) fn collect_config_speed_alias_entries(
     Ok(())
 }
 
+pub(crate) fn extract_effort_from_payload_params(
+    params: &serde_norway::Mapping,
+    protocol: &str,
+) -> Option<String> {
+    let string_param = |key: &str| {
+        yaml_mapping_value(params, key)
+            .and_then(serde_norway::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase)
+    };
+    let budget_effort = |key: &str| match yaml_mapping_value(params, key)
+        .and_then(serde_norway::Value::as_i64)
+    {
+        Some(0) => Some("none".to_string()),
+        Some(-1) => Some("auto".to_string()),
+        _ => None,
+    };
+
+    if protocol.eq_ignore_ascii_case("openai") {
+        string_param("reasoning_effort").or_else(|| string_param("reasoning.effort"))
+    } else if protocol.eq_ignore_ascii_case("claude") {
+        string_param("output_config.effort")
+            .or_else(|| string_param("reasoning.effort"))
+            .or_else(|| {
+                (string_param("thinking.type").as_deref() == Some("disabled"))
+                    .then(|| "none".to_string())
+            })
+    } else if protocol.eq_ignore_ascii_case("gemini") {
+        string_param("generationConfig.thinkingConfig.thinkingLevel")
+            .or_else(|| budget_effort("generationConfig.thinkingConfig.thinkingBudget"))
+            .or_else(|| string_param("reasoning.effort"))
+    } else if protocol.eq_ignore_ascii_case("antigravity") {
+        string_param("request.generationConfig.thinkingConfig.thinkingLevel")
+            .or_else(|| budget_effort("request.generationConfig.thinkingConfig.thinkingBudget"))
+            .or_else(|| string_param("generationConfig.thinkingConfig.thinkingLevel"))
+            .or_else(|| budget_effort("generationConfig.thinkingConfig.thinkingBudget"))
+            .or_else(|| string_param("reasoning.effort"))
+    } else {
+        string_param("reasoning.effort")
+            .or_else(|| string_param("reasoning_effort"))
+            .or_else(|| string_param("output_config.effort"))
+    }
+}
+
+pub(crate) fn payload_params_have_thinking_override(params: &serde_norway::Mapping) -> bool {
+    [
+        "reasoning.effort",
+        "reasoning_effort",
+        "output_config.effort",
+        "thinking.type",
+        "generationConfig.thinkingConfig.thinkingLevel",
+        "generationConfig.thinkingConfig.thinkingBudget",
+        "request.generationConfig.thinkingConfig.thinkingLevel",
+        "request.generationConfig.thinkingConfig.thinkingBudget",
+    ]
+    .into_iter()
+    .any(|key| yaml_mapping_value(params, key).is_some())
+}
+
+pub(crate) fn insert_effort_payload_params(
+    params_mapping: &mut serde_norway::Mapping,
+    protocol: &str,
+    source_model: &str,
+    effort: &str,
+) {
+    if effort.is_empty() {
+        return;
+    }
+    if protocol.eq_ignore_ascii_case("openai") {
+        params_mapping.insert(
+            yaml_key("reasoning_effort"),
+            serde_norway::Value::String(effort.to_string()),
+        );
+        if source_model.to_ascii_lowercase().starts_with("deepseek") {
+            params_mapping.insert(
+                yaml_key("thinking.type"),
+                serde_norway::Value::String(
+                    if effort == "none" {
+                        "disabled"
+                    } else {
+                        "enabled"
+                    }
+                    .to_string(),
+                ),
+            );
+        }
+    } else if protocol.eq_ignore_ascii_case("claude") {
+        if effort == "none" {
+            params_mapping.insert(
+                yaml_key("thinking.type"),
+                serde_norway::Value::String("disabled".to_string()),
+            );
+        } else {
+            params_mapping.insert(
+                yaml_key("output_config.effort"),
+                serde_norway::Value::String(effort.to_string()),
+            );
+        }
+    } else if protocol.eq_ignore_ascii_case("gemini") {
+        match effort {
+            "none" => {
+                params_mapping.insert(
+                    yaml_key("generationConfig.thinkingConfig.thinkingBudget"),
+                    serde_norway::Value::Number(0.into()),
+                );
+            }
+            "auto" => {
+                params_mapping.insert(
+                    yaml_key("generationConfig.thinkingConfig.thinkingBudget"),
+                    serde_norway::Value::Number((-1).into()),
+                );
+            }
+            _ => {
+                params_mapping.insert(
+                    yaml_key("generationConfig.thinkingConfig.thinkingLevel"),
+                    serde_norway::Value::String(effort.to_string()),
+                );
+            }
+        }
+    } else if protocol.eq_ignore_ascii_case("antigravity") {
+        match effort {
+            "none" => {
+                params_mapping.insert(
+                    yaml_key("request.generationConfig.thinkingConfig.thinkingBudget"),
+                    serde_norway::Value::Number(0.into()),
+                );
+            }
+            "auto" => {
+                params_mapping.insert(
+                    yaml_key("request.generationConfig.thinkingConfig.thinkingBudget"),
+                    serde_norway::Value::Number((-1).into()),
+                );
+            }
+            _ => {
+                params_mapping.insert(
+                    yaml_key("request.generationConfig.thinkingConfig.thinkingLevel"),
+                    serde_norway::Value::String(effort.to_string()),
+                );
+            }
+        }
+    } else {
+        params_mapping.insert(
+            yaml_key("reasoning.effort"),
+            serde_norway::Value::String(effort.to_string()),
+        );
+    }
+}
+
 pub(crate) fn find_thinking_alias_effort(
     root: &serde_norway::Mapping,
     alias: &str,
@@ -1065,17 +1471,7 @@ pub(crate) fn find_thinking_alias_effort(
         };
         let effort = yaml_mapping_value(rule, "params")
             .and_then(serde_norway::Value::as_mapping)
-            .and_then(|params| {
-                if protocol.eq_ignore_ascii_case("openai") {
-                    yaml_mapping_value(params, "reasoning_effort")
-                        .or_else(|| yaml_mapping_value(params, "reasoning.effort"))
-                } else {
-                    yaml_mapping_value(params, "reasoning.effort")
-                }
-            })
-            .and_then(serde_norway::Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
+            .and_then(|params| extract_effort_from_payload_params(params, protocol));
         let Some(effort) = effort else {
             continue;
         };
@@ -1088,7 +1484,7 @@ pub(crate) fn find_thinking_alias_effort(
             .iter()
             .any(|model| thinking_payload_model_matches(model, alias, protocol))
         {
-            return Some(effort.to_ascii_lowercase());
+            return Some(effort);
         }
     }
     None
@@ -1164,8 +1560,8 @@ pub(crate) fn add_model_alias_to_yaml(
     }
 
     match &source.location {
-        ThinkingAliasSourceLocation::CodexOauth => {
-            append_codex_oauth_model_alias(root, &source.source.model, alias)?;
+        ThinkingAliasSourceLocation::OauthChannel { channel } => {
+            append_oauth_channel_model_alias(root, channel, &source.source.model, alias)?;
         }
         ThinkingAliasSourceLocation::ConfigModel {
             section,
@@ -1186,6 +1582,7 @@ pub(crate) fn add_model_alias_to_yaml(
     if effort.is_empty() && !fast {
         return render_updated_core_yaml(&mut document, updated);
     }
+    let shared_with_openai = alias_shared_with_openai_compatibility(root, alias);
     let payload = root
         .entry(yaml_key("payload"))
         .or_insert_with(|| serde_norway::Value::Mapping(serde_norway::Mapping::new()))
@@ -1207,39 +1604,29 @@ pub(crate) fn add_model_alias_to_yaml(
         serde_norway::Value::String(source.source.protocol.clone()),
     );
     let mut params_mapping = serde_norway::Mapping::new();
-    if !effort.is_empty() {
-        params_mapping.insert(
-            yaml_key(if source.source.protocol == "openai" {
-                "reasoning_effort"
-            } else {
-                "reasoning.effort"
-            }),
-            serde_norway::Value::String(effort.to_string()),
-        );
-    }
+    insert_effort_payload_params(
+        &mut params_mapping,
+        &source.source.protocol,
+        &source.source.model,
+        effort,
+    );
     if fast {
         params_mapping.insert(
             yaml_key("service_tier"),
             serde_norway::Value::String("priority".to_string()),
         );
     }
-    if !effort.is_empty()
-        && source.source.protocol == "openai"
-        && source
-            .source
-            .model
-            .to_ascii_lowercase()
-            .starts_with("deepseek")
+    let mut models_seq = vec![serde_norway::Value::Mapping(model_mapping)];
+    if fast
+        && matches!(&source.location, ThinkingAliasSourceLocation::OauthChannel { channel } if channel == "codex")
+        && !shared_with_openai
     {
-        params_mapping.insert(
-            yaml_key("thinking.type"),
-            serde_norway::Value::String("enabled".to_string()),
-        );
+        models_seq.push(codex_compact_payload_model(alias));
     }
     let mut rule_mapping = serde_norway::Mapping::new();
     rule_mapping.insert(
         yaml_key("models"),
-        serde_norway::Value::Sequence(vec![serde_norway::Value::Mapping(model_mapping)]),
+        serde_norway::Value::Sequence(models_seq),
     );
     rule_mapping.insert(
         yaml_key("params"),
@@ -1267,8 +1654,8 @@ pub(crate) fn add_speed_alias_to_yaml(
     }
 
     match &source.location {
-        ThinkingAliasSourceLocation::CodexOauth => {
-            append_codex_oauth_model_alias(root, &source.source.model, alias)?;
+        ThinkingAliasSourceLocation::OauthChannel { channel } => {
+            append_oauth_channel_model_alias(root, channel, &source.source.model, alias)?;
         }
         ThinkingAliasSourceLocation::ConfigModel {
             section,
@@ -1285,6 +1672,7 @@ pub(crate) fn add_speed_alias_to_yaml(
     }
 
     remove_speed_payload_model(root, alias)?;
+    let shared_with_openai = alias_shared_with_openai_compatibility(root, alias);
     let payload = root
         .entry(yaml_key("payload"))
         .or_insert_with(|| serde_norway::Value::Mapping(serde_norway::Mapping::new()))
@@ -1310,10 +1698,16 @@ pub(crate) fn add_speed_alias_to_yaml(
         yaml_key("service_tier"),
         serde_norway::Value::String("priority".to_string()),
     );
+    let mut models_seq = vec![serde_norway::Value::Mapping(model_mapping)];
+    if matches!(&source.location, ThinkingAliasSourceLocation::OauthChannel { channel } if channel == "codex")
+        && !shared_with_openai
+    {
+        models_seq.push(codex_compact_payload_model(alias));
+    }
     let mut rule_mapping = serde_norway::Mapping::new();
     rule_mapping.insert(
         yaml_key("models"),
-        serde_norway::Value::Sequence(vec![serde_norway::Value::Mapping(model_mapping)]),
+        serde_norway::Value::Sequence(models_seq),
     );
     rule_mapping.insert(
         yaml_key("params"),
@@ -1324,8 +1718,39 @@ pub(crate) fn add_speed_alias_to_yaml(
     render_updated_core_yaml(&mut document, updated)
 }
 
-pub(crate) fn append_codex_oauth_model_alias(
+fn codex_compact_payload_model(alias: &str) -> serde_norway::Value {
+    let mut compact = serde_norway::Mapping::new();
+    compact.insert(
+        yaml_key("name"),
+        serde_norway::Value::String(alias.to_string()),
+    );
+    compact.insert(
+        yaml_key("protocol"),
+        serde_norway::Value::String("openai-response".to_string()),
+    );
+    compact.insert(
+        yaml_key("from-protocol"),
+        serde_norway::Value::String("responses".to_string()),
+    );
+    serde_norway::Value::Mapping(compact)
+}
+
+fn alias_shared_with_openai_compatibility(root: &serde_norway::Mapping, alias: &str) -> bool {
+    yaml_mapping_value(root, "openai-compatibility")
+        .and_then(serde_norway::Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_norway::Value::as_mapping)
+        .filter_map(|provider| yaml_mapping_value(provider, "models"))
+        .filter_map(serde_norway::Value::as_sequence)
+        .flatten()
+        .filter_map(configured_model_identity)
+        .any(|(_, name, _)| name.eq_ignore_ascii_case(alias))
+}
+
+pub(crate) fn append_oauth_channel_model_alias(
     root: &mut serde_norway::Mapping,
+    channel: &str,
     source_model: &str,
     alias: &str,
 ) -> Result<(), String> {
@@ -1334,11 +1759,11 @@ pub(crate) fn append_codex_oauth_model_alias(
         .or_insert_with(|| serde_norway::Value::Mapping(serde_norway::Mapping::new()))
         .as_mapping_mut()
         .ok_or_else(|| "oauth-model-alias must be a YAML mapping".to_string())?;
-    let codex_aliases = oauth_aliases
-        .entry(yaml_key("codex"))
+    let channel_aliases = oauth_aliases
+        .entry(yaml_key(channel))
         .or_insert_with(|| serde_norway::Value::Sequence(Vec::new()))
         .as_sequence_mut()
-        .ok_or_else(|| "oauth-model-alias.codex must be an array".to_string())?;
+        .ok_or_else(|| format!("oauth-model-alias.{channel} must be an array"))?;
     let mut alias_mapping = serde_norway::Mapping::new();
     alias_mapping.insert(
         yaml_key("name"),
@@ -1349,7 +1774,7 @@ pub(crate) fn append_codex_oauth_model_alias(
         serde_norway::Value::String(alias.to_string()),
     );
     alias_mapping.insert(yaml_key("fork"), serde_norway::Value::Bool(true));
-    codex_aliases.push(serde_norway::Value::Mapping(alias_mapping));
+    channel_aliases.push(serde_norway::Value::Mapping(alias_mapping));
     Ok(())
 }
 
@@ -1489,11 +1914,14 @@ pub(crate) fn remove_thinking_alias_from_yaml(
         let oauth_aliases = oauth_aliases
             .as_mapping_mut()
             .ok_or_else(|| "oauth-model-alias must be a YAML mapping".to_string())?;
-        if let Some(codex_aliases) = yaml_mapping_value_mut(oauth_aliases, "codex") {
-            let codex_aliases = codex_aliases
+        let mut empty_channels = Vec::new();
+        for (channel_key, entries) in oauth_aliases.iter_mut() {
+            let channel_name = channel_key.as_str().unwrap_or("unknown");
+            let entries = entries
                 .as_sequence_mut()
-                .ok_or_else(|| "oauth-model-alias.codex must be an array".to_string())?;
-            codex_aliases.retain(|entry| {
+                .ok_or_else(|| format!("oauth-model-alias.{channel_name} must be an array"))?;
+            let before = entries.len();
+            entries.retain(|entry| {
                 let matches = entry
                     .as_mapping()
                     .and_then(|mapping| yaml_mapping_value(mapping, "alias"))
@@ -1504,14 +1932,18 @@ pub(crate) fn remove_thinking_alias_from_yaml(
                 }
                 !matches
             });
-            if codex_aliases.is_empty() {
-                oauth_aliases.remove(yaml_key("codex"));
+            if entries.len() != before && entries.is_empty() {
+                empty_channels.push(channel_key.clone());
             }
+        }
+        for channel_key in empty_channels {
+            oauth_aliases.remove(&channel_key);
         }
         remove_oauth_section = oauth_aliases.is_empty();
     }
-    removed |= remove_config_thinking_alias(root, "codex-api-key", "codex", alias)?;
-    removed |= remove_config_thinking_alias(root, "openai-compatibility", "openai", alias)?;
+    for &(section, _, _, protocol, _) in CONFIG_ALIAS_SECTIONS {
+        removed |= remove_config_thinking_alias(root, section, protocol, alias)?;
+    }
     if !removed {
         return Err(format!("Alias model {alias} does not exist; refresh and try again"));
     }
@@ -1586,8 +2018,9 @@ pub(crate) fn configured_model_alias_exists(root: &serde_norway::Mapping, alias:
             })
         });
     oauth_exists
-        || ["codex-api-key", "openai-compatibility"]
-            .into_iter()
+        || MODEL_ALIAS_CONFIG_SECTIONS
+            .iter()
+            .copied()
             .filter_map(|section| yaml_mapping_value(root, section))
             .filter_map(serde_norway::Value::as_sequence)
             .flatten()
@@ -1605,7 +2038,9 @@ pub(crate) fn remove_config_thinking_alias(
     protocol: &str,
     alias: &str,
 ) -> Result<bool, String> {
-    if find_thinking_alias_effort(root, alias, protocol).is_none() {
+    if find_thinking_alias_effort(root, alias, protocol).is_none()
+        && find_speed_alias_service_tier(root, alias, protocol).is_some()
+    {
         return Ok(false);
     }
     let Some(providers) = yaml_mapping_value_mut(root, section) else {
@@ -1697,10 +2132,7 @@ pub(crate) fn remove_thinking_payload_model(
                 if let Some(rule_mapping) = rule.as_mapping_mut() {
                     let has_effort = yaml_mapping_value(rule_mapping, "params")
                         .and_then(serde_norway::Value::as_mapping)
-                        .is_some_and(|params| {
-                            yaml_mapping_value(params, "reasoning.effort").is_some()
-                                || yaml_mapping_value(params, "reasoning_effort").is_some()
-                        });
+                        .is_some_and(payload_params_have_thinking_override);
                     if has_effort {
                         if let Some(models) = yaml_mapping_value_mut(rule_mapping, "models") {
                             let models = models
@@ -1708,8 +2140,10 @@ pub(crate) fn remove_thinking_payload_model(
                                 .ok_or_else(|| "payload.override.models must be an array".to_string())?;
                             let before = models.len();
                             models.retain(|model| {
-                                !thinking_payload_model_matches(model, alias, "codex")
-                                    && !thinking_payload_model_matches(model, alias, "openai")
+                                !ALL_ALIAS_PROTOCOLS
+                                    .iter()
+                                    .any(|protocol| thinking_payload_model_matches(model, alias, protocol))
+                                    && !thinking_payload_model_matches(model, alias, "openai-response")
                             });
                             removed_from_rule = models.len() != before;
                             models_empty = models.is_empty();
@@ -1763,6 +2197,7 @@ pub(crate) fn remove_speed_payload_model(
                             models.retain(|model| {
                                 !thinking_payload_model_matches(model, alias, "codex")
                                     && !thinking_payload_model_matches(model, alias, "openai")
+                                    && !thinking_payload_model_matches(model, alias, "openai-response")
                             });
                             removed_from_rule = models.len() != before;
                             models_empty = models.is_empty();

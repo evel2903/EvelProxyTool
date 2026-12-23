@@ -538,12 +538,18 @@ export const quotaRowsFor = (provider: QuotaProvider, payload: unknown): QuotaRo
   }
 
   const groups = Array.isArray(value.groups) ? value.groups : [];
-  return groups.flatMap((group) => {
-    if (!isRecord(group) || !Array.isArray(group.buckets)) return [];
-    const buckets = group.buckets;
+  return groups.flatMap((group): QuotaRow[] => {
+    if (!isRecord(group)) return [];
     const groupLabel = readString(group, 'display_name', 'displayName')
       || quotaText('quota.service.quota');
     const groupDescription = readString(group, 'description');
+    const buckets = group.buckets ?? [];
+    if (!Array.isArray(buckets)) return [];
+    if (buckets.length === 0) {
+      return groupDescription
+        ? [{ label: groupLabel, detail: groupDescription, remainingPercent: null }]
+        : [];
+    }
     return buckets
       .map((bucket, index): QuotaRow | null => {
         if (!isRecord(bucket)) return null;

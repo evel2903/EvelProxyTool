@@ -21,6 +21,7 @@ pub(super) fn test_agent_models(names: &[&str]) -> Vec<AgentModelOption> {
             alias: None,
             is_alias: false,
             context_window: Some(200_000),
+            reasoning_levels: Vec::new(),
         })
         .collect()
 }
@@ -42,7 +43,10 @@ pub(super) fn test_codex_oauth_thinking_source(model: &str) -> ResolvedThinkingA
             provider: "Codex OAuth".to_string(),
             kind: "codex-oauth".to_string(),
             protocol: "codex".to_string(),
+            supported_efforts: Vec::new(),
         },
-        location: ThinkingAliasSourceLocation::CodexOauth,
+        location: ThinkingAliasSourceLocation::OauthChannel {
+            channel: "codex".to_string(),
+        },
     }
 }

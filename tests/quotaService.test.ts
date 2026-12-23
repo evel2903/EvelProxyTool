@@ -176,6 +176,22 @@ describe('quotaRowsFor', () => {
     ]);
   });
 
+  it('Antigravity 分组没有 buckets 时仍显示分组说明', () => {
+    const rows = quotaRowsFor('antigravity', {
+      groups: [{
+        display_name: 'Workspace',
+        description: 'Managed by workspace billing',
+        buckets: [],
+      }],
+    });
+
+    expect(rows).toEqual([{
+      label: 'Workspace',
+      detail: 'Managed by workspace billing',
+      remainingPercent: null,
+    }]);
+  });
+
   it('合并 xAI 每周、月度和按量付费额度', () => {
     const rows = quotaRowsFor('xai', {
       weekly: {

@@ -147,7 +147,19 @@ type ClaudeModelMappings = {
   maxContextTokens: number;
   autoCompactPct: number;
   disableAutoCompact: boolean;
+  effortLevel: string | null;
 };
+
+const CLAUDE_CODE_EFFORT_OPTIONS = [
+  { value: '', labelKey: 'agents.claudeCodeRuntime.effortDefault' },
+  { value: 'none', labelKey: 'aliases.effortLabel.off' },
+  { value: 'minimal', labelKey: 'aliases.effortLabel.minimal' },
+  { value: 'low', labelKey: 'aliases.effortLabel.low' },
+  { value: 'medium', labelKey: 'aliases.effortLabel.medium' },
+  { value: 'high', labelKey: 'aliases.effortLabel.high' },
+  { value: 'xhigh', labelKey: 'aliases.effortLabel.xhigh' },
+  { value: 'max', labelKey: 'aliases.effortLabel.max' },
+] as const;
 
 const CODEX_OAUTH_LOGIN_REQUIRED_ERROR = 'CODEX_OAUTH_LOGIN_REQUIRED';
 const DEFAULT_CLAUDE_CODE_MAX_CONTEXT_TOKENS = 200_000;
@@ -163,6 +175,7 @@ const createClaudeModelMappings = (model: string): ClaudeModelMappings => ({
   maxContextTokens: DEFAULT_CLAUDE_CODE_MAX_CONTEXT_TOKENS,
   autoCompactPct: DEFAULT_CLAUDE_AUTO_COMPACT_PCT,
   disableAutoCompact: false,
+  effortLevel: null,
 });
 
 const createClaudeModelMappingsByClient = (): Record<
@@ -926,6 +939,7 @@ export function AgentsPage() {
         maxContextTokens: source.maxContextTokens ?? DEFAULT_CLAUDE_CODE_MAX_CONTEXT_TOKENS,
         autoCompactPct: source.autoCompactPct ?? DEFAULT_CLAUDE_AUTO_COMPACT_PCT,
         disableAutoCompact: Boolean(source.disableAutoCompact),
+        effortLevel: source.effortLevel?.trim().toLowerCase() || null,
       };
       return sameAgentModelMappings(currentClientDraft, next)
         ? current
@@ -1097,6 +1111,19 @@ export function AgentsPage() {
     }));
   };
 
+  const changeClaudeCodeEffortLevel = (effortLevel: string) => {
+    if (selected !== 'claude-code') return;
+    claudeModelMappingsDirtyRef.current[selected] = true;
+    const normalized = effortLevel.trim().toLowerCase();
+    setClaudeModelMappingsDraftByClient((current) => ({
+      ...current,
+      [selected]: {
+        ...current[selected],
+        effortLevel: normalized || null,
+      },
+    }));
+  };
+
   const changeClaudeCustomMapping = (enabled: boolean) => {
     if (!isClaudeModelMappingClient) return;
     setClaudeCustomMappingByClient((current) => ({ ...current, [selected]: enabled }));
@@ -1113,6 +1140,7 @@ export function AgentsPage() {
         maxContextTokens: currentClientDraft.maxContextTokens,
         autoCompactPct: currentClientDraft.autoCompactPct,
         disableAutoCompact: currentClientDraft.disableAutoCompact,
+        effortLevel: currentClientDraft.effortLevel,
       };
       if (!sameAgentModelMappings(currentClientDraft, next)) {
         claudeModelMappingsDirtyRef.current[selected] = true;
@@ -1160,6 +1188,7 @@ export function AgentsPage() {
     resolved.maxContextTokens = claudeModelMappingsDraft.maxContextTokens;
     resolved.autoCompactPct = claudeModelMappingsDraft.autoCompactPct;
     resolved.disableAutoCompact = claudeModelMappingsDraft.disableAutoCompact;
+    resolved.effortLevel = claudeModelMappingsDraft.effortLevel || null;
     return resolved;
   };
 
@@ -1672,6 +1701,16 @@ export function AgentsPage() {
                       {modelHint}
                     </span>
                   ) : null}
+                  {selectedModelOption?.reasoningLevels?.length ? (
+                    <div className="agent-model-efforts" aria-label={t('agents.model.effortsLabel')}>
+                      <span className="agent-model-efforts-label">{t('agents.model.effortsLabel')}</span>
+                      <div className="thinking-level-tags readonly">
+                        {selectedModelOption.reasoningLevels.map((level) => (
+                          <span key={level}>{level}</span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
                 </section>
               ) : null}
 
@@ -1767,6 +1806,24 @@ export function AgentsPage() {
                           />
                           <span className="switch-track" />
                         </span>
+                      </label>
+                      <label className="agent-claude-code-effort-field">
+                        <span>{t('agents.claudeCodeRuntime.effortLevel')}</span>
+                        <select
+                          value={claudeModelMappingsDraft.effortLevel ?? ''}
+                          onChange={(event) => changeClaudeCodeEffortLevel(event.currentTarget.value)}
+                          disabled={busy || modelLoading}
+                          aria-describedby="claude-code-effort-hint"
+                        >
+                          {CLAUDE_CODE_EFFORT_OPTIONS.map((option) => (
+                            <option key={option.value || 'default'} value={option.value}>
+                              {t(option.labelKey)}
+                            </option>
+                          ))}
+                        </select>
+                        <small id="claude-code-effort-hint">
+                          {t('agents.claudeCodeRuntime.effortLevelHint')}
+                        </small>
                       </label>
                     </div>
                   ) : null}

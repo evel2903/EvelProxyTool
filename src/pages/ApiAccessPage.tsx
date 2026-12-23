@@ -91,6 +91,19 @@ export const META_DEFAULT_HEADERS = [
 ].join('\n');
 export const OPENAI_THINKING_LEVELS = ['low', 'medium', 'high', 'xhigh'] as const;
 export const DEEPSEEK_THINKING_LEVELS = OPENAI_THINKING_LEVELS;
+export const CLAUDE_THINKING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'auto'] as const;
+export const GEMINI_THINKING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'auto'] as const;
+export const CODEX_THINKING_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] as const;
+export const META_THINKING_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh'] as const;
+export const ALL_THINKING_LEVEL_PRESETS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent', 'auto'] as const;
+
+export const presetThinkingLevelsForCategory = (category: ProviderCategory): readonly string[] => {
+  if (category === 'claude-api-key') return CLAUDE_THINKING_LEVELS;
+  if (category === 'gemini-api-key') return GEMINI_THINKING_LEVELS;
+  if (category === 'codex-api-key') return CODEX_THINKING_LEVELS;
+  if (category === 'meta-api-key') return META_THINKING_LEVELS;
+  return ALL_THINKING_LEVEL_PRESETS;
+};
 
 type ProviderDefinition = {
   id: ProviderCategory;
@@ -507,9 +520,7 @@ const draftFromRow = (row: ProviderRow): ProviderDraft => {
     disableCooling: readBoolean(row.record, 'disable-cooling', 'disableCooling'),
     websockets: readBoolean(row.record, 'websockets'),
     testModel: readString(row.record, 'test-model', 'testModel'),
-    thinkingLevels: definition.openAi
-      ? thinkingLevelsFromModels(row.models)
-      : undefined,
+    thinkingLevels: thinkingLevelsFromModels(row.models),
     disabled: row.disabled,
     cloakMode: isRecord(row.record.cloak) ? readString(row.record.cloak, 'mode') : '',
     cloakStrictMode: isRecord(row.record.cloak)
@@ -553,9 +564,10 @@ export const createProviderDraft = (category: ProviderCategory): ProviderDraft =
       ...draft,
       baseUrl: META_BASE_URL,
       headersText: META_DEFAULT_HEADERS,
+      thinkingLevels: [],
     };
   }
-  if (category !== 'deepseek') return draft;
+  if (category !== 'deepseek') return { ...draft, thinkingLevels: [] };
   return {
     ...draft,
     name: 'DeepSeek',
@@ -578,8 +590,8 @@ export const applyProviderPreset = (
   category: ProviderCategory,
   draft: ProviderDraft,
 ): ProviderDraft => {
-  if (!definitionFor(category).openAi || draft.thinkingLevels === undefined) return draft;
-  const levels = category === 'deepseek'
+  if (draft.thinkingLevels === undefined) return draft;
+  const levels = category === 'deepseek' && draft.thinkingLevels.length === 0
     ? [...DEEPSEEK_THINKING_LEVELS]
     : draft.thinkingLevels;
   return {
@@ -936,7 +948,7 @@ export function ApiAccessPage() {
     setError('');
     setEditingRow(row);
     const draft = draftFromRow(row);
-    setDialogDraft(activeCategory === 'deepseek'
+    setDialogDraft(activeCategory === 'deepseek' && !(draft.thinkingLevels?.length)
       ? { ...draft, thinkingLevels: [...DEEPSEEK_THINKING_LEVELS] }
       : draft);
     setDialogOpen(true);
@@ -1698,12 +1710,29 @@ function ApiProviderDialog({
     setThinkingLevelInput('');
   };
 
+  const toggleThinkingLevel = (level: string) => {
+    const normalized = level.trim().toLowerCase();
+    if (!normalized) return;
+    setDraft((current) => {
+      const levels = current.thinkingLevels ?? [];
+      const exists = levels.some((item) => item.toLowerCase() === normalized);
+      return {
+        ...current,
+        thinkingLevels: exists
+          ? levels.filter((item) => item.toLowerCase() !== normalized)
+          : [...levels, normalized],
+      };
+    });
+  };
+
   const removeThinkingLevel = (level: string) => {
     setDraft((current) => ({
       ...current,
       thinkingLevels: (current.thinkingLevels ?? []).filter((item) => item !== level),
     }));
   };
+
+  const presetThinkingLevels = presetThinkingLevelsForCategory(activeCategory);
 
   const discoverModels = async () => {
     const baseUrlRequired =
@@ -1864,52 +1893,57 @@ function ApiProviderDialog({
             </div>
           </div>
         ) : null}
-        {activeCategory === 'deepseek' ? (
-          <div className="thinking-level-config">
-            <div className="thinking-level-heading">
-              <strong>{t('apiAccess.thinking.builtIn')}</strong>
-              <span>{t('apiAccess.thinking.builtInDescription')}</span>
-            </div>
-            <div className="thinking-level-tags readonly">
-              {DEEPSEEK_THINKING_LEVELS.map((level) => <span key={level}>{level}</span>)}
-            </div>
+        <div className="thinking-level-config">
+          <div className="thinking-level-heading">
+            <strong>{t('apiAccess.thinking.title')}</strong>
+            <span>{t('apiAccess.thinking.description')}</span>
           </div>
-        ) : activeCategory === 'openai-compatibility' ? (
-          <div className="thinking-level-config">
-            <div className="thinking-level-heading">
-              <strong>{t('apiAccess.thinking.title')}</strong>
-              <span>{t('apiAccess.thinking.description')}</span>
+          <div className="thinking-level-presets">
+            {presetThinkingLevels.map((level) => {
+              const active = (draft.thinkingLevels ?? []).some((item) => item.toLowerCase() === level);
+              return (
+                <button
+                  type="button"
+                  key={level}
+                  className={`thinking-level-preset${active ? ' active' : ''}`}
+                  onClick={() => toggleThinkingLevel(level)}
+                  disabled={busy}
+                >
+                  {level}
+                </button>
+              );
+            })}
+          </div>
+          <div className="thinking-level-entry">
+            <input
+              value={thinkingLevelInput}
+              onChange={(event) => setThinkingLevelInput(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  addThinkingLevel();
+                }
+              }}
+              placeholder={t('apiAccess.thinking.placeholder')}
+              disabled={busy}
+            />
+            <button type="button" className="secondary-button compact-button" onClick={addThinkingLevel} disabled={busy || !thinkingLevelInput.trim()}>
+              <Plus size={14} />{t('apiAccess.thinking.add')}
+            </button>
+          </div>
+          {(draft.thinkingLevels?.length ?? 0) > 0 ? (
+            <div className="thinking-level-tags">
+              {draft.thinkingLevels?.map((level) => (
+                <span key={level}>
+                  {level}
+                  <button type="button" onClick={() => removeThinkingLevel(level)} title={t('apiAccess.thinking.delete', { level })} aria-label={t('apiAccess.thinking.deleteAria', { level })} disabled={busy}>
+                    <X size={12} />
+                  </button>
+                </span>
+              ))}
             </div>
-            <div className="thinking-level-entry">
-              <input
-                value={thinkingLevelInput}
-                onChange={(event) => setThinkingLevelInput(event.currentTarget.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') {
-                    event.preventDefault();
-                    addThinkingLevel();
-                  }
-                }}
-                placeholder={t('apiAccess.thinking.placeholder')}
-              />
-              <button type="button" className="secondary-button compact-button" onClick={addThinkingLevel} disabled={!thinkingLevelInput.trim()}>
-                <Plus size={14} />{t('apiAccess.thinking.add')}
-              </button>
-            </div>
-            {(draft.thinkingLevels?.length ?? 0) > 0 ? (
-              <div className="thinking-level-tags">
-                {draft.thinkingLevels?.map((level) => (
-                  <span key={level}>
-                    {level}
-                    <button type="button" onClick={() => removeThinkingLevel(level)} title={t('apiAccess.thinking.delete', { level })} aria-label={t('apiAccess.thinking.deleteAria', { level })}>
-                      <X size={12} />
-                    </button>
-                  </span>
-                ))}
-              </div>
-            ) : <small className="thinking-level-empty">{t('apiAccess.thinking.empty')}</small>}
-            </div>
-        ) : null}
+          ) : <small className="thinking-level-empty">{t('apiAccess.thinking.empty')}</small>}
+        </div>
         <div className="model-config-card" ref={modelCardRef}>
           <div className="model-config-heading">
             <div><span>{t('apiAccess.models.title')}</span><small>{t('apiAccess.models.description')}</small></div>

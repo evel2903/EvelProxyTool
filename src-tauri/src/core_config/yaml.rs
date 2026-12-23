@@ -602,7 +602,20 @@ pub(crate) fn replace_yaml_sequence_value(
     let trimmed_end = original.trim_end_matches(char::is_whitespace).len();
     let trailing = &original[trimmed_end..];
 
-    let serialized = if prefix.trim().is_empty() {
+    let serialized = if prefix.trim().is_empty()
+        && value.as_sequence().is_some_and(Vec::is_empty)
+    {
+        // Unlike block list items, a flow-style [] must be indented past its parent key.
+        let parent = content[..line_start].lines().rev().find(|line| {
+            let text = line.trim_start();
+            !text.is_empty() && !text.starts_with('#')
+        });
+        if parent.is_some_and(|line| line.starts_with(prefix)) {
+            "  []".to_string()
+        } else {
+            "[]".to_string()
+        }
+    } else if prefix.trim().is_empty() {
         let serialized = serde_norway::to_string(value)
             .map_err(|err| format!("Failed to serialize core config sequence: {err}"))?;
         let serialized = serialized.trim_end_matches(['\r', '\n']);

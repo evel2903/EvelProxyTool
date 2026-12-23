@@ -72,10 +72,11 @@ pub(super) fn close_desktop_connection() -> Result<(), String> {
 
 pub(super) async fn launch_antigravity_desktop(
     home: &Path,
-    port: u16,
+    config: &GuiConfigFile,
     key: &str,
     model: &str,
 ) -> Result<(), String> {
+    let port = config.port;
     if !antigravity_desktop_version_supported(read_antigravity_version(home).as_deref()) {
         return Err(
             "The desktop bridge requires Antigravity 2.15.1 or newer on Windows"
@@ -92,6 +93,19 @@ pub(super) async fn launch_antigravity_desktop(
                 .to_owned(),
         );
     }
+    let runtime_models = fetch_codex_runtime_models(port, key)
+        .await
+        .unwrap_or_default();
+    let definitions = fetch_all_oauth_model_definitions(config)
+        .await
+        .into_iter()
+        .flat_map(|(_, defs)| defs)
+        .collect::<Vec<_>>();
+    codex_catalog::merge_reasoning_levels_into_agent_models(
+        &mut available,
+        &runtime_models,
+        &definitions,
+    );
     // The applied model is listed first in the desktop's model picker.
     available.sort_by_key(|candidate| candidate.name != model);
     let route = RouteConfig {

@@ -2276,6 +2276,12 @@ pub(crate) fn inspect_claude_code_model_mappings(
         .get(DISABLE_AUTO_COMPACT_ENV)
         .and_then(serde_json::Value::as_str)
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    let effort_level = env
+        .get("CLAUDE_CODE_EFFORT_LEVEL")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_ascii_lowercase);
     Ok(Some(ClaudeDesktopModelMappings {
         opus,
         sonnet,
@@ -2286,6 +2292,7 @@ pub(crate) fn inspect_claude_code_model_mappings(
         max_context_tokens,
         auto_compact_pct,
         disable_auto_compact,
+        effort_level,
     }))
 }
 
@@ -2422,6 +2429,7 @@ pub(crate) fn claude_code_model_settings(
         max_context_tokens: mappings.max_context_tokens,
         auto_compact_pct: mappings.auto_compact_pct,
         disable_auto_compact: mappings.disable_auto_compact,
+        effort_level: mappings.effort_level.clone(),
     }
 }
 

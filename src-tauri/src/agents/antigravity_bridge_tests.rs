@@ -72,6 +72,7 @@ fn option(name: &str, context_window: Option<u64>) -> AgentModelOption {
         alias: None,
         is_alias: false,
         context_window,
+        reasoning_levels: Vec::new(),
     }
 }
 fn route(port: u16) -> RouteConfig {
@@ -539,21 +540,39 @@ fn antigravity_bridge_adds_cpa_models_to_desktop_catalog() {
         ]}],
     });
     inject_catalog(&mut doc, &models);
+    // `gpt-test` uses default 4 efforts (low, medium, high, xhigh);
+    // `claude-test` gets full Claude 7 efforts (none, minimal, low, medium, high, xhigh, max).
     let gpt = &doc["models"]["byom/gpt-test-high"];
     assert_eq!(gpt["model"], "MODEL_PLACEHOLDER_M338");
     assert_eq!(gpt["modelUrl"], "gemini-api://gpt-test__high");
     assert_eq!(gpt["displayName"], "gpt-test (Evel) (High)");
     assert_eq!(gpt["thinkingLevel"], 3);
     assert_eq!(doc["models"]["byom/gpt-test-low"]["model"], "MODEL_PLACEHOLDER_M336");
+    assert_eq!(doc["models"]["byom/gpt-test-xhigh"]["thinkingLevel"], 4);
     assert_eq!(gpt["maxTokens"], 240_000);
-    assert_eq!(doc["models"]["byom/claude-test-low"]["model"], "MODEL_PLACEHOLDER_M339");
-    assert_eq!(doc["models"].as_object().unwrap().len(), 8);
+
+    let claude_none = &doc["models"]["byom/claude-test-none"];
+    assert_eq!(claude_none["model"], "MODEL_PLACEHOLDER_M340");
+    assert_eq!(claude_none["supportsThinking"], false);
+    assert!(claude_none.get("thinkingLevel").is_none());
+    let claude_max = &doc["models"]["byom/claude-test-max"];
+    assert_eq!(claude_max["modelUrl"], "gemini-api://claude-test__max");
+    assert_eq!(claude_max["displayName"], "claude-test (Evel) (Max)");
+    assert_eq!(claude_max["thinkingLevel"], 4);
+    assert_eq!(doc["models"].as_object().unwrap().len(), 13);
     assert_eq!(doc["groupedModels"]["byom/gpt-test"]["defaultThinkingSuffix"], "medium");
+    assert_eq!(doc["groupedModels"]["byom/claude-test"]["defaultThinkingSuffix"], "high");
     assert_eq!(doc["groupedModels"]["byom/gpt-test"]["supportedThinkingLevels"][0],
         json!({"thinkingSuffix": "low", "thinkingDisplayName": "Low"}));
+    assert_eq!(doc["groupedModels"]["byom/claude-test"]["supportedThinkingLevels"].as_array().unwrap().len(), 7);
     assert_eq!(
         doc["agentModelSorts"][0]["groups"][1]["modelIds"],
-        json!(["native", "byom/gpt-test-low", "byom/gpt-test-medium", "byom/gpt-test-high", "byom/claude-test-low", "byom/claude-test-medium", "byom/claude-test-high"])
+        json!([
+            "native",
+            "byom/gpt-test-low", "byom/gpt-test-medium", "byom/gpt-test-high", "byom/gpt-test-xhigh",
+            "byom/claude-test-none", "byom/claude-test-minimal", "byom/claude-test-low",
+            "byom/claude-test-medium", "byom/claude-test-high", "byom/claude-test-xhigh", "byom/claude-test-max"
+        ])
     );
     assert_eq!(doc["agentModelSorts"][0]["groups"][0]["modelIds"], json!(["other"]));
     let once = doc.clone();
@@ -566,8 +585,12 @@ fn antigravity_bridge_adds_cpa_models_to_desktop_catalog() {
     inject_catalog(&mut doc, &models);
     assert_eq!(
         doc["agentModelSorts"],
-        json!([{"displayName": "Recommended", "groups": [{"modelIds":
-            ["native-high", "byom/gpt-test-low", "byom/gpt-test-medium", "byom/gpt-test-high", "byom/claude-test-low", "byom/claude-test-medium", "byom/claude-test-high"]}]}])
+        json!([{"displayName": "Recommended", "groups": [{"modelIds": [
+            "native-high",
+            "byom/gpt-test-low", "byom/gpt-test-medium", "byom/gpt-test-high", "byom/gpt-test-xhigh",
+            "byom/claude-test-none", "byom/claude-test-minimal", "byom/claude-test-low",
+            "byom/claude-test-medium", "byom/claude-test-high", "byom/claude-test-xhigh", "byom/claude-test-max"
+        ]}]}])
     );
 
     let mut doc = json!({"models": {}});
@@ -576,7 +599,11 @@ fn antigravity_bridge_adds_cpa_models_to_desktop_catalog() {
     assert_eq!(
         doc["agentModelSorts"],
         json!([{"displayName": "Recommended", "groups": [{"displayName": "Recommended",
-            "modelIds": ["byom/gpt-test-low", "byom/gpt-test-medium", "byom/gpt-test-high", "byom/claude-test-low", "byom/claude-test-medium", "byom/claude-test-high"]}]}])
+            "modelIds": [
+                "byom/gpt-test-low", "byom/gpt-test-medium", "byom/gpt-test-high", "byom/gpt-test-xhigh",
+                "byom/claude-test-none", "byom/claude-test-minimal", "byom/claude-test-low",
+                "byom/claude-test-medium", "byom/claude-test-high", "byom/claude-test-xhigh", "byom/claude-test-max"
+            ]}]}])
     );
 
     let full: serde_json::Map<String, Value> = (334..366)
@@ -683,4 +710,140 @@ async fn antigravity_bridge_gemini_api_route_uses_the_picked_cpa_model() {
         assert_eq!(response.status(), expected);
     }
     assert_eq!(json_mock.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn antigravity_bridge_injects_full_claude_efforts_and_routes_extended_levels() {
+    let mut claude = option("claude-opus-4-7", Some(1_000_000));
+    claude.reasoning_levels = vec![
+        "none".to_owned(),
+        "minimal".to_owned(),
+        "low".to_owned(),
+        "medium".to_owned(),
+        "high".to_owned(),
+        "xhigh".to_owned(),
+        "max".to_owned(),
+    ];
+    let mut doc = json!({
+        "models": {},
+        "groupedModels": {"native": {"displayName": "Native"}},
+        "agentModelSorts": [{"displayName": "Recommended", "groups": [{"displayName": "Recommended", "modelIds": []}]}],
+    });
+    inject_catalog(&mut doc, &[claude.clone()]);
+    let models_map = doc["models"].as_object().unwrap();
+    assert_eq!(models_map.len(), 7);
+    let suffixes: Vec<&str> = doc["groupedModels"]["byom/claude-opus-4-7"]
+        ["supportedThinkingLevels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["thinkingSuffix"].as_str())
+        .collect();
+    assert_eq!(
+        suffixes,
+        vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(
+        doc["groupedModels"]["byom/claude-opus-4-7"]["defaultThinkingSuffix"],
+        "high"
+    );
+    // Off effort disables thinking and omits thinkingLevel.
+    let none_entry = &doc["models"]["byom/claude-opus-4-7-none"];
+    assert_eq!(none_entry["supportsThinking"], json!(false));
+    assert!(none_entry.get("thinkingLevel").is_none());
+    let max_entry = &doc["models"]["byom/claude-opus-4-7-max"];
+    assert_eq!(max_entry["supportsThinking"], json!(true));
+    assert_eq!(max_entry["thinkingLevel"], json!(4));
+    assert_eq!(max_entry["modelUrl"], json!("gemini-api://claude-opus-4-7__max"));
+
+    // Live bridge routes extended effort suffixes to CPA inline syntax.
+    let json_mock = mock_server(
+        StatusCode::OK,
+        "application/json",
+        completion().to_string().into_bytes(),
+    )
+    .await;
+    let bridge = Bridge::start(RouteConfig {
+        port: json_mock.port,
+        key: "synthetic-cpa-key".to_owned(),
+        model: "claude-opus-4-7".to_owned(),
+        models: vec![claude],
+    })
+    .await
+    .unwrap();
+    let input = json!({"contents":[{"role":"user","parts":[{"text":"hi"}]}]});
+    for level in ["none", "minimal", "xhigh", "max", "ultra"] {
+        let response = client()
+            .post(format!(
+                "{}/v1beta/models/claude-opus-4-7__{level}:generateContent",
+                bridge.endpoint
+            ))
+            .json(&input)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "level {level}");
+    }
+    let paths: Vec<String> = json_mock
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|req| req.path.clone())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "/v1beta/models/claude-opus-4-7(none):generateContent",
+            "/v1beta/models/claude-opus-4-7(minimal):generateContent",
+            "/v1beta/models/claude-opus-4-7(xhigh):generateContent",
+            "/v1beta/models/claude-opus-4-7(max):generateContent",
+            "/v1beta/models/claude-opus-4-7(ultra):generateContent",
+        ]
+    );
+}
+
+#[test]
+fn antigravity_bridge_compacts_efforts_within_32_placeholder_slots() {
+    let models: Vec<AgentModelOption> = (0..10)
+        .map(|i| {
+            let mut m = option(&format!("claude-opus-4-7-v{i}"), Some(1_000_000));
+            m.reasoning_levels = vec![
+                "none".to_owned(),
+                "minimal".to_owned(),
+                "low".to_owned(),
+                "medium".to_owned(),
+                "high".to_owned(),
+                "xhigh".to_owned(),
+                "max".to_owned(),
+            ];
+            m
+        })
+        .collect();
+    let mut doc = json!({
+        "models": {},
+        "groupedModels": {"native": {"displayName": "Native"}},
+        "agentModelSorts": [{"displayName": "Recommended", "groups": [{"displayName": "Recommended", "modelIds": []}]}],
+    });
+    inject_catalog(&mut doc, &models);
+    let models_map = doc["models"].as_object().unwrap();
+    assert!(models_map.len() <= 32, "got {} entries", models_map.len());
+    // Every model must receive at least one slot (none dropped).
+    for i in 0..10 {
+        let prefix = format!("byom/claude-opus-4-7-v{i}");
+        assert!(
+            models_map.keys().any(|k| k == &prefix || k.starts_with(&format!("{prefix}-"))),
+            "missing model v{i}"
+        );
+    }
+    // Every placeholder stays inside MODEL_PLACEHOLDER_M334..M365.
+    for entry in models_map.values() {
+        let enum_name = entry["model"].as_str().unwrap();
+        let num: u32 = enum_name
+            .strip_prefix("MODEL_PLACEHOLDER_M")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((334..=365).contains(&num), "out of range enum {enum_name}");
+    }
 }

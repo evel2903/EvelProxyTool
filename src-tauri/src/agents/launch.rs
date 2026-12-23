@@ -67,7 +67,7 @@ pub(crate) async fn launch_agent(
         (AgentClient::Antigravity, "app") => {
             let model = status.applied_model.as_deref().ok_or("Apply an Antigravity model first")?;
             super::antigravity_desktop::launch_antigravity_desktop(
-                &home, config.port, effective_agent_api_key(&config), model,
+                &home, &config, effective_agent_api_key(&config), model,
             ).await
         }
         (AgentClient::ClaudeDesktop | AgentClient::ZCode | AgentClient::Antigravity, "cli") => {

@@ -255,6 +255,24 @@ describe('agent configuration update action', () => {
     })).toBe('update');
   });
 
+  test('Claude Code updates when only effortLevel changes', () => {
+    const base = { opus: 'model-a', sonnet: 'model-a', haiku: 'model-a' };
+    expect(sameAgentModelMappings({ ...base, effortLevel: null }, { ...base, effortLevel: '' })).toBeTrue();
+    expect(sameAgentModelMappings({ ...base, effortLevel: 'XHigh' }, { ...base, effortLevel: 'xhigh' })).toBeTrue();
+    expect(sameAgentModelMappings({ ...base, effortLevel: 'high' }, { ...base, effortLevel: 'max' })).toBeFalse();
+
+    expect(resolveAgentConfigurationAction({
+      client: 'claude-code',
+      modificationState: 'applied',
+      selectedModel: 'model-a',
+      appliedModel: 'model-a',
+      oauthConfiguration: false,
+      appliedOauthConfiguration: false,
+      modelMappings: { ...base, effortLevel: 'max' },
+      appliedModelMappings: { ...base, effortLevel: null },
+    })).toBe('update');
+  });
+
   test('Pi never exposes the model update action', () => {
     expect(appliedConfiguration('pi', 'model-b')).toBe('close');
   });

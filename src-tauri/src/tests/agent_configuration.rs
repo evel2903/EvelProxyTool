@@ -199,6 +199,7 @@ fn claude_code_role_mappings_drive_settings() {
         max_context_tokens: 272_000,
         auto_compact_pct: 80,
         disable_auto_compact: false,
+        effort_level: None,
     };
     let models = vec![
         AgentModelOption {
@@ -206,24 +207,28 @@ fn claude_code_role_mappings_drive_settings() {
             alias: None,
             is_alias: false,
             context_window: Some(1_000_000),
+            reasoning_levels: Vec::new(),
         },
         AgentModelOption {
             name: mappings.opus.clone(),
             alias: Some("gpt-opus-base".to_string()),
             is_alias: true,
             context_window: Some(128_000),
+            reasoning_levels: Vec::new(),
         },
         AgentModelOption {
             name: mappings.sonnet.clone(),
             alias: None,
             is_alias: false,
             context_window: Some(272_000),
+            reasoning_levels: Vec::new(),
         },
         AgentModelOption {
             name: mappings.haiku.clone(),
             alias: None,
             is_alias: false,
             context_window: Some(128_000),
+            reasoning_levels: Vec::new(),
         },
     ];
     let rendered = build_claude_agent_config(
@@ -259,6 +264,7 @@ fn claude_code_runtime_settings_keep_per_role_1m_suffixes() {
         max_context_tokens: 1_000_000,
         auto_compact_pct: 75,
         disable_auto_compact: true,
+        effort_level: None,
     };
     let models = vec![
         AgentModelOption {
@@ -266,12 +272,14 @@ fn claude_code_runtime_settings_keep_per_role_1m_suffixes() {
             alias: Some("Custom Pro".to_string()),
             is_alias: false,
             context_window: Some(200_000),
+            reasoning_levels: Vec::new(),
         },
         AgentModelOption {
             name: "custom-flash".to_string(),
             alias: Some("Custom Flash".to_string()),
             is_alias: false,
             context_window: Some(200_000),
+            reasoning_levels: Vec::new(),
         },
     ];
     let rendered = build_claude_agent_config(
@@ -323,12 +331,72 @@ fn claude_code_runtime_settings_keep_per_role_1m_suffixes() {
 }
 
 #[test]
+fn claude_code_effort_level_roundtrips_through_settings_json() {
+    let mut mappings = ClaudeDesktopModelMappings {
+        opus: "claude-opus-4-7".to_string(),
+        sonnet: "claude-sonnet-4-6".to_string(),
+        haiku: "claude-haiku-4-5".to_string(),
+        opus_1m: false,
+        sonnet_1m: false,
+        haiku_1m: false,
+        max_context_tokens: 200_000,
+        auto_compact_pct: 90,
+        disable_auto_compact: false,
+        effort_level: Some("xhigh".to_string()),
+    };
+    let models = test_agent_models(&["claude-opus-4-7", "claude-sonnet-4-6", "claude-haiku-4-5"]);
+
+    let home = agent_test_home("claude-code-effort-roundtrip");
+    let settings_path = home.join(".claude/settings.json");
+    fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+
+    let rendered = build_claude_agent_config(
+        None,
+        "http://127.0.0.1:8317",
+        "test-key",
+        "claude-sonnet-4-6",
+        &models,
+        Some(&mappings),
+    )
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert_eq!(value["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "xhigh");
+
+    fs::write(&settings_path, &rendered).unwrap();
+    let parsed = inspect_claude_code_model_mappings(&settings_path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parsed.effort_level.as_deref(), Some("xhigh"));
+
+    // Clearing effort_level removes CLAUDE_CODE_EFFORT_LEVEL on re-apply.
+    mappings.effort_level = None;
+    let cleared = build_claude_agent_config(
+        Some(&rendered),
+        "http://127.0.0.1:8317",
+        "test-key",
+        "claude-sonnet-4-6",
+        &models,
+        Some(&mappings),
+    )
+    .unwrap();
+    let cleared_value: serde_json::Value = serde_json::from_str(&cleared).unwrap();
+    assert!(cleared_value["env"].get("CLAUDE_CODE_EFFORT_LEVEL").is_none());
+    fs::write(&settings_path, &cleared).unwrap();
+    let reparsed = inspect_claude_code_model_mappings(&settings_path)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reparsed.effort_level, None);
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn claude_desktop_keeps_original_context_when_1m_is_off() {
     let models = vec![AgentModelOption {
         name: "runtime-model".to_string(),
         alias: None,
         is_alias: false,
         context_window: Some(1_000_000),
+        reasoning_levels: Vec::new(),
     }];
     let entry = claude_desktop_inference_model(
         CLAUDE_DESKTOP_SONNET_MODEL_ID,
@@ -358,6 +426,11 @@ fn codex_agent_config_uses_managed_provider_without_losing_comments() {
     assert_eq!(
         value["model_provider"].as_str(),
         Some(MANAGED_AGENT_PROVIDER_ID)
+    );
+    assert_eq!(
+        value["model_providers"][MANAGED_AGENT_PROVIDER_ID]["supports_standalone_web_search"]
+            .as_bool(),
+        Some(true)
     );
     assert_eq!(value["model"].as_str(), Some("gpt-test"));
     assert_eq!(
@@ -577,18 +650,21 @@ fn claude_desktop_profile_keeps_non_claude_models_internal() {
             alias: None,
             is_alias: false,
             context_window: Some(1_000_000),
+            reasoning_levels: Vec::new(),
         },
         AgentModelOption {
             name: mappings.sonnet.clone(),
             alias: None,
             is_alias: false,
             context_window: Some(272_000),
+            reasoning_levels: Vec::new(),
         },
         AgentModelOption {
             name: mappings.haiku.clone(),
             alias: None,
             is_alias: false,
             context_window: Some(1_000_000),
+            reasoning_levels: Vec::new(),
         },
     ];
     let profile = build_claude_desktop_profile(
@@ -1171,30 +1247,35 @@ fn agent_model_list_parser_exposes_aliases_as_selectable_model_ids() {
                 alias: Some("GPT 5".to_string()),
                 is_alias: false,
                 context_window: Some(272_000),
+                reasoning_levels: Vec::new(),
             },
             AgentModelOption {
                 name: "claude-sonnet".to_string(),
                 alias: None,
                 is_alias: false,
                 context_window: Some(1_000_000),
+                reasoning_levels: Vec::new(),
             },
             AgentModelOption {
                 name: "claude-sonnet-xhigh".to_string(),
                 alias: Some("claude-sonnet".to_string()),
                 is_alias: true,
                 context_window: Some(1_000_000),
+                reasoning_levels: Vec::new(),
             },
             AgentModelOption {
                 name: "visible-alias".to_string(),
                 alias: Some("hidden-original".to_string()),
                 is_alias: true,
                 context_window: Some(128_000),
+                reasoning_levels: Vec::new(),
             },
             AgentModelOption {
                 name: "deepseek-chat".to_string(),
                 alias: None,
                 is_alias: false,
                 context_window: None,
+                reasoning_levels: Vec::new(),
             },
         ]
     );
@@ -1293,12 +1374,14 @@ agent-default-model:
             alias: Some("Selected Model".to_string()),
             is_alias: false,
             context_window: Some(272_000),
+            reasoning_levels: Vec::new(),
         },
         AgentModelOption {
             name: "gpt-other".to_string(),
             alias: None,
             is_alias: false,
             context_window: None,
+            reasoning_levels: Vec::new(),
         },
     ];
     let rendered = build_deepseek_harness_settings(
@@ -1674,12 +1757,14 @@ fn claude_desktop_uses_selected_alias_directly_with_original_context() {
             alias: None,
             is_alias: false,
             context_window: Some(1_000_000),
+            reasoning_levels: Vec::new(),
         },
         AgentModelOption {
             name: "gpt-high".to_string(),
             alias: Some("gpt-original".to_string()),
             is_alias: true,
             context_window: Some(128_000),
+            reasoning_levels: Vec::new(),
         },
     ];
 
@@ -1848,6 +1933,7 @@ fn agent_model_validation_only_accepts_models_in_current_list() {
         alias: Some("GPT 5.4".to_string()),
         is_alias: false,
         context_window: None,
+        reasoning_levels: Vec::new(),
     }];
 
     assert_eq!(

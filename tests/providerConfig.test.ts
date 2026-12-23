@@ -1,16 +1,22 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  ALL_THINKING_LEVEL_PRESETS,
   allModelSelectionForDiscovery,
   applyProviderRemarkIdentity,
   applyProviderPreset,
   buildProviderRecord,
+  CLAUDE_THINKING_LEVELS,
+  CODEX_THINKING_LEVELS,
   createProviderDraft,
   DEEPSEEK_BASE_URL,
   DEEPSEEK_THINKING_LEVELS,
   exclusionsForModelSelection,
+  GEMINI_THINKING_LEVELS,
+  META_THINKING_LEVELS,
   modelSelectionForDiscovery,
   parseProviderHeaders,
   parseProviderApiKeys,
+  presetThinkingLevelsForCategory,
   providerCategoryMatchesRecord,
   providerRecordWithDisabledState,
   providerSectionOrder,
@@ -41,13 +47,14 @@ it('parses multiline API keys into unique trimmed entries', () => {
 });
 
 describe('API 接入配置合并', () => {
-  it('固定使用 Codex、OpenAI、DeepSeek、Claude、Gemini 顺序且不包含 Vertex', () => {
+  it('固定使用 Codex、OpenAI、DeepSeek、Claude、Gemini、Meta 顺序且不包含 Vertex', () => {
     expect(providerSectionOrder).toEqual([
       'codex-api-key',
       'openai-compatibility',
       'deepseek',
       'claude-api-key',
       'gemini-api-key',
+      'meta-api-key',
     ]);
   });
 
@@ -132,6 +139,43 @@ describe('API 接入配置合并', () => {
       {
         name: 'reasoning-b',
         thinking: { effort: 'high', levels: ['fast', 'ultra'] },
+      },
+    ]);
+  });
+
+  it('Claude、Gemini、Codex、Meta 提供商均支持完整思考等级预设并写入模型配置', () => {
+    expect(presetThinkingLevelsForCategory('claude-api-key')).toEqual([...CLAUDE_THINKING_LEVELS]);
+    expect(presetThinkingLevelsForCategory('gemini-api-key')).toEqual([...GEMINI_THINKING_LEVELS]);
+    expect(presetThinkingLevelsForCategory('codex-api-key')).toEqual([...CODEX_THINKING_LEVELS]);
+    expect(presetThinkingLevelsForCategory('meta-api-key')).toEqual([...META_THINKING_LEVELS]);
+    expect(presetThinkingLevelsForCategory('deepseek')).toEqual([...ALL_THINKING_LEVEL_PRESETS]);
+    expect(presetThinkingLevelsForCategory('openai-compatibility')).toEqual([...ALL_THINKING_LEVEL_PRESETS]);
+
+    const claudeDraft = applyProviderPreset('claude-api-key', {
+      ...createProviderDraft('claude-api-key'),
+      apiKey: 'claude-key',
+      thinkingLevels: [...CLAUDE_THINKING_LEVELS],
+      models: [{ name: 'claude-opus-4-7' }],
+    });
+    const claudeRecord = buildProviderRecord('claude-api-key', claudeDraft);
+    expect(claudeRecord.models).toEqual([
+      {
+        name: 'claude-opus-4-7',
+        thinking: { levels: [...CLAUDE_THINKING_LEVELS] },
+      },
+    ]);
+
+    const geminiDraft = applyProviderPreset('gemini-api-key', {
+      ...createProviderDraft('gemini-api-key'),
+      apiKey: 'gemini-key',
+      thinkingLevels: ['none', 'minimal', 'low', 'medium', 'high'],
+      models: [{ name: 'gemini-2.5-pro' }],
+    });
+    const geminiRecord = buildProviderRecord('gemini-api-key', geminiDraft);
+    expect(geminiRecord.models).toEqual([
+      {
+        name: 'gemini-2.5-pro',
+        thinking: { levels: ['none', 'minimal', 'low', 'medium', 'high'] },
       },
     ]);
   });

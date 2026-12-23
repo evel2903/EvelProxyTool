@@ -30,11 +30,131 @@ const SKIP_SIGNATURE: &str = "c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I=";
 // ponytail: CPA reports no output limit; fixed values, per-model limits if CPA exposes them.
 const DEFAULT_CONTEXT: u64 = 128_000;
 const MAX_OUTPUT: u64 = 32_768;
-/// Thinking levels offered per CPA model: (CPA level, label, desktop level).
-const EFFORTS: [(&str, &str, u8); 3] = [("low", "Low", 1), ("medium", "Medium", 2), ("high", "High", 3)];
+/// All thinking/effort levels the Antigravity bridge recognizes:
+/// `(cpa_level, display_label, desktop_thinking_level, supports_thinking)`.
+const ALL_EFFORTS: [(&str, &str, u8, bool); 10] = [
+    ("none", "None", 0, false),
+    ("minimal", "Minimal", 1, true),
+    ("low", "Low", 1, true),
+    ("medium", "Medium", 2, true),
+    ("high", "High", 3, true),
+    ("xhigh", "XHigh", 4, true),
+    ("max", "Max", 4, true),
+    ("ultra", "Ultra", 4, true),
+    ("persistent", "Persistent", 4, true),
+    ("auto", "Auto", 2, true),
+];
+/// Fallback efforts when a model has no explicit or platform-specific levels.
+const DEFAULT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
+/// Compact effort subset used when Antigravity's 32 placeholder slots tighten.
+const COMPACT_EFFORTS: &[&str] = &["low", "medium", "high"];
 /// Picker URLs are `gemini-api://{model}__{level}`: only characters that
 /// survive any URL handling. CPA receives `{model}({level})`.
 const EFFORT_SEPARATOR: &str = "__";
+
+fn effort_descriptor(effort: &str) -> Option<(&'static str, &'static str, u8, bool)> {
+    let normalized = effort.trim().to_ascii_lowercase();
+    ALL_EFFORTS
+        .into_iter()
+        .find(|(cpa, ..)| *cpa == normalized)
+}
+
+fn efforts_for_model(model: &AgentModelOption) -> Vec<(&'static str, &'static str, u8, bool)> {
+    let levels = if !model.reasoning_levels.is_empty() {
+        model.reasoning_levels.clone()
+    } else {
+        let inferred = crate::codex_catalog::resolve_platform_reasoning_levels(
+            &model.name,
+            model.alias.as_deref(),
+            None,
+            None,
+        );
+        if !inferred.is_empty() {
+            inferred
+        } else {
+            DEFAULT_EFFORTS
+                .iter()
+                .map(|level| (*level).to_string())
+                .collect()
+        }
+    };
+    let mut resolved: Vec<(&'static str, &'static str, u8, bool)> = Vec::new();
+    for level in levels {
+        if let Some(descriptor) = effort_descriptor(&level) {
+            if !resolved.iter().any(|(cpa, ..)| *cpa == descriptor.0) {
+                resolved.push(descriptor);
+            }
+        }
+    }
+    if resolved.is_empty() {
+        for level in DEFAULT_EFFORTS {
+            if let Some(descriptor) = effort_descriptor(level) {
+                resolved.push(descriptor);
+            }
+        }
+    }
+    resolved.sort_by_key(|(cpa, ..)| crate::codex_catalog::canonical_reasoning_level_order(cpa));
+    resolved
+}
+
+fn fit_efforts_to_slots(
+    efforts: &[(&'static str, &'static str, u8, bool)],
+    available_slots: usize,
+) -> Vec<(&'static str, &'static str, u8, bool)> {
+    if available_slots == 0 || efforts.is_empty() {
+        return Vec::new();
+    }
+    if efforts.len() <= available_slots {
+        return efforts.to_vec();
+    }
+    if available_slots < COMPACT_EFFORTS.len() {
+        return Vec::new();
+    }
+    // Prefer core levels first, then high-tier levels (`xhigh`, `max`, `ultra`, `minimal`, `none`).
+    let priority_order = [
+        "low", "medium", "high", "xhigh", "max", "minimal", "ultra", "none", "auto",
+    ];
+    let mut picked: Vec<(&'static str, &'static str, u8, bool)> = Vec::new();
+    for level in priority_order {
+        if picked.len() >= available_slots {
+            break;
+        }
+        if let Some(descriptor) = efforts.iter().find(|(cpa, ..)| *cpa == level) {
+            picked.push(*descriptor);
+        }
+    }
+    for descriptor in efforts {
+        if picked.len() >= available_slots {
+            break;
+        }
+        if !picked.iter().any(|(cpa, ..)| *cpa == descriptor.0) {
+            picked.push(*descriptor);
+        }
+    }
+    picked.sort_by_key(|(cpa, ..)| crate::codex_catalog::canonical_reasoning_level_order(cpa));
+    picked
+}
+
+fn default_thinking_suffix(
+    model: &AgentModelOption,
+    efforts: &[(&'static str, &'static str, u8, bool)],
+) -> &'static str {
+    let preferred: &[&str] = if crate::codex_catalog::is_claude_model(
+        &model.name,
+        model.alias.as_deref(),
+        None,
+    ) {
+        &["high", "medium", "low", "xhigh", "max"]
+    } else {
+        &["medium", "high", "low", "xhigh", "max"]
+    };
+    for candidate in preferred {
+        if let Some((cpa, ..)) = efforts.iter().find(|(cpa, ..)| cpa == candidate) {
+            return cpa;
+        }
+    }
+    efforts.first().map(|(cpa, ..)| *cpa).unwrap_or("medium")
+}
 
 #[derive(Clone)]
 pub(super) struct RouteConfig {
@@ -430,8 +550,11 @@ async fn handle_gemini(
         }
     };
     let (id, effort) = match model.rsplit_once(EFFORT_SEPARATOR) {
-        Some((id, effort)) if EFFORTS.iter().any(|(e, ..)| *e == effort) => (id, Some(effort)),
-        _ => (model.as_str(), None),
+        Some((id, effort)) => match effort_descriptor(effort) {
+            Some((canonical, ..)) => (id, Some(canonical)),
+            None => (model.as_str(), None),
+        },
+        None => (model.as_str(), None),
     };
     if !valid_model_id(id) || !route.models.iter().any(|m| m.name == id) {
         state.fail("Desktop requested a model EvelProxyTool does not offer");
@@ -722,34 +845,59 @@ fn inject_catalog(doc: &mut Value, models: &[AgentModelOption]) {
         .is_some_and(|groups| !groups.is_empty());
     let mut added = Vec::new();
     // ponytail: name-based filter for image-only models; use CPA capabilities if it reports them.
-    let chat_models = models
+    let mut pending = Vec::new();
+    for model in models
         .iter()
-        .filter(|m| valid_model_id(&m.name) && !m.name.contains("image"));
-    for model in chat_models {
+        .filter(|m| valid_model_id(&m.name) && !m.name.contains("image"))
+    {
         // Grouped catalogs list families of `{base}-{thinking suffix}` keys;
         // each thinking level takes its own placeholder slot.
         let base = format!("byom/{}", model.name);
-        if doc["models"].get(format!("{base}-medium")).is_some()
-            || (grouped && doc["groupedModels"].get(&base).is_some())
-        {
+        let desired_efforts = efforts_for_model(model);
+        let already_injected = (grouped && doc["groupedModels"].get(&base).is_some())
+            || desired_efforts
+                .iter()
+                .any(|(effort, ..)| doc["models"].get(format!("{base}-{effort}")).is_some());
+        if already_injected {
             continue;
         }
-        if slots.len() < EFFORTS.len() {
+        pending.push((model, base, desired_efforts));
+    }
+    let mut remaining_desired: usize = pending
+        .iter()
+        .map(|(_, _, efforts)| efforts.len())
+        .sum();
+    for (index, (model, base, desired_efforts)) in pending.iter().enumerate() {
+        let remaining_slots = slots.len();
+        if remaining_slots == 0 {
             break;
+        }
+        let remaining_models = pending.len() - index;
+        let slot_budget = if remaining_desired <= remaining_slots {
+            desired_efforts.len()
+        } else {
+            desired_efforts
+                .len()
+                .min(remaining_slots.div_ceil(remaining_models))
+        };
+        remaining_desired = remaining_desired.saturating_sub(desired_efforts.len());
+        let chosen_efforts = fit_efforts_to_slots(desired_efforts, slot_budget);
+        if chosen_efforts.is_empty() {
+            continue;
         }
         let name = format!("{} (Evel)", model.name);
         let context = model.context_window.unwrap_or(DEFAULT_CONTEXT);
-        for (effort, label, level) in EFFORTS {
+        for (effort, label, level, supports_thinking) in &chosen_efforts {
             let key = format!("{base}-{effort}");
-            doc["models"][key.as_str()] = json!({
+            let mut entry = json!({
                 "model": slots.next(),
                 "displayName": format!("{name} ({label})"),
                 "modelUrl": format!("gemini-api://{}{EFFORT_SEPARATOR}{effort}", model.name),
                 "maxTokens": context + MAX_OUTPUT.max(40_000),
                 "maxOutputTokens": MAX_OUTPUT,
                 "recommended": true,
-                "supportsThinking": true,
-                "supportsThoughtCirculation": true,
+                "supportsThinking": supports_thinking,
+                "supportsThoughtCirculation": supports_thinking,
                 "supportsImages": true,
                 "supportsVideo": false,
                 "supportsPdf": false,
@@ -758,18 +906,21 @@ fn inject_catalog(doc: &mut Value, models: &[AgentModelOption]) {
                 "modelProvider": "MODEL_PROVIDER_GOOGLE",
                 "toolFormatterType": "TOOL_FORMATTER_TYPE_NONE",
                 "quotaInfo": {"remainingFraction": 1.0},
-                "thinkingLevel": level,
             });
+            if *supports_thinking && *level > 0 {
+                entry["thinkingLevel"] = json!(level);
+            }
+            doc["models"][key.as_str()] = entry;
             added.push(Value::String(key));
         }
         if grouped {
-            let levels: Vec<Value> = EFFORTS
+            let levels: Vec<Value> = chosen_efforts
                 .iter()
-                .map(|(effort, label, _)| json!({"thinkingSuffix": effort, "thinkingDisplayName": label}))
+                .map(|(effort, label, ..)| json!({"thinkingSuffix": effort, "thinkingDisplayName": label}))
                 .collect();
             doc["groupedModels"][base.as_str()] = json!({
                 "displayName": name,
-                "defaultThinkingSuffix": "medium",
+                "defaultThinkingSuffix": default_thinking_suffix(model, &chosen_efforts),
                 "supportedThinkingLevels": levels,
             });
         }

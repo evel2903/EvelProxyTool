@@ -402,11 +402,9 @@ pub(crate) async fn get_thinking_alias_sources(
     let content = fetch_management_config_yaml(&config).await?;
     let available_models =
         fetch_agent_models(config.port, effective_agent_api_key(&config)).await?;
-    let definitions = fetch_codex_model_definitions(&config)
-        .await
-        .unwrap_or_default();
+    let definitions = fetch_all_oauth_model_definitions(&config).await;
     Ok(
-        resolved_thinking_alias_sources(&content, &definitions, &available_models)?
+        resolved_thinking_alias_sources_for_channels(&content, &definitions, &available_models)?
             .into_iter()
             .map(|resolved| resolved.source)
             .collect(),
@@ -436,13 +434,11 @@ pub(crate) async fn create_thinking_alias(
     let content = fetch_management_config_yaml(&config).await?;
     let available_models =
         fetch_agent_models(config.port, effective_agent_api_key(&config)).await?;
-    let definitions = fetch_codex_model_definitions(&config)
-        .await
-        .unwrap_or_default();
+    let definitions = fetch_all_oauth_model_definitions(&config).await;
     let sources = if effort.is_empty() {
-        resolved_alias_sources(&content, &definitions, &available_models, false)?
+        resolved_alias_sources_for_channels(&content, &definitions, &available_models, false, false)?
     } else {
-        resolved_thinking_alias_sources(&content, &definitions, &available_models)?
+        resolved_thinking_alias_sources_for_channels(&content, &definitions, &available_models)?
     };
     let source = sources
         .iter()
@@ -471,7 +467,7 @@ pub(crate) async fn create_thinking_alias(
     }
 
     let updated = add_model_alias_to_yaml(&content, &source, &alias, &effort, fast)?;
-    put_management_config_yaml(&config, &updated).await?;
+    put_management_alias_config_changes(&config, &content, &updated).await?;
     thinking_aliases_from_yaml(&updated)
 }
 
@@ -484,7 +480,7 @@ pub(crate) async fn delete_thinking_alias(
     let alias = validate_thinking_alias_model_id(&alias, "Alias model")?;
     let content = fetch_management_config_yaml(&config).await?;
     let updated = remove_thinking_alias_from_yaml(&content, &alias)?;
-    put_management_config_yaml(&config, &updated).await?;
+    put_management_alias_config_changes(&config, &content, &updated).await?;
     thinking_aliases_from_yaml(&updated)
 }
 
@@ -505,11 +501,9 @@ pub(crate) async fn get_speed_alias_sources(
     let content = fetch_management_config_yaml(&config).await?;
     let available_models =
         fetch_agent_models(config.port, effective_agent_api_key(&config)).await?;
-    let definitions = fetch_codex_model_definitions(&config)
-        .await
-        .unwrap_or_default();
+    let definitions = fetch_all_oauth_model_definitions(&config).await;
     Ok(
-        resolved_speed_alias_sources(&content, &definitions, &available_models)?
+        resolved_speed_alias_sources_for_channels(&content, &definitions, &available_models)?
             .into_iter()
             .map(|resolved| resolved.source)
             .collect(),
@@ -531,10 +525,8 @@ pub(crate) async fn create_speed_alias(
     let content = fetch_management_config_yaml(&config).await?;
     let available_models =
         fetch_agent_models(config.port, effective_agent_api_key(&config)).await?;
-    let definitions = fetch_codex_model_definitions(&config)
-        .await
-        .unwrap_or_default();
-    let sources = resolved_speed_alias_sources(&content, &definitions, &available_models)?;
+    let definitions = fetch_all_oauth_model_definitions(&config).await;
+    let sources = resolved_speed_alias_sources_for_channels(&content, &definitions, &available_models)?;
     let source = sources
         .iter()
         .find(|source| source.source.id == source_id)
@@ -561,7 +553,7 @@ pub(crate) async fn create_speed_alias(
     }
 
     let updated = add_speed_alias_to_yaml(&content, &source, &alias)?;
-    put_management_config_yaml(&config, &updated).await?;
+    put_management_alias_config_changes(&config, &content, &updated).await?;
     speed_aliases_from_yaml(&updated)
 }
 
@@ -574,7 +566,7 @@ pub(crate) async fn delete_speed_alias(
     let alias = validate_thinking_alias_model_id(&alias, "Alias model")?;
     let content = fetch_management_config_yaml(&config).await?;
     let updated = remove_speed_alias_from_yaml(&content, &alias)?;
-    put_management_config_yaml(&config, &updated).await?;
+    put_management_alias_config_changes(&config, &content, &updated).await?;
     speed_aliases_from_yaml(&updated)
 }
 
@@ -687,7 +679,13 @@ pub(crate) async fn fetch_prepared_agent_models(
 ) -> Result<PreparedAgentModels, String> {
     let api_key = effective_agent_api_key(config);
     if client == AgentClient::Codex {
-        let runtime_models = fetch_codex_runtime_models(config.port, api_key).await?;
+        let mut runtime_models = fetch_codex_runtime_models(config.port, api_key).await?;
+        let definitions = fetch_all_oauth_model_definitions(config)
+            .await
+            .into_iter()
+            .flat_map(|(_, defs)| defs)
+            .collect::<Vec<_>>();
+        codex_catalog::merge_model_definitions_into_runtime(&mut runtime_models, &definitions);
         prepare_codex_agent_models(&runtime_models)
     } else {
         let mut models = fetch_agent_models(config.port, api_key).await?;
@@ -746,7 +744,25 @@ pub(crate) fn resolve_claude_desktop_model_mappings(
         max_context_tokens: requested.max_context_tokens,
         auto_compact_pct: requested.auto_compact_pct,
         disable_auto_compact: requested.disable_auto_compact,
+        effort_level: None,
     }))
+}
+
+pub(crate) fn normalize_claude_code_effort_level(
+    value: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(raw) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = raw.to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "auto"
+    ) {
+        Ok(Some(normalized))
+    } else {
+        Err(format!("Unsupported Claude Code effort level: {raw}"))
+    }
 }
 
 pub(crate) fn resolve_claude_code_model_mappings(
@@ -765,6 +781,7 @@ pub(crate) fn resolve_claude_code_model_mappings(
     if !(1..=100).contains(&requested.auto_compact_pct) {
         return Err("Claude Code auto-compact trigger percentage must be between 1 and 100".to_string());
     }
+    let effort_level = normalize_claude_code_effort_level(requested.effort_level.as_deref())?;
     let max_context_tokens = if requested.opus_1m || requested.sonnet_1m || requested.haiku_1m {
         CLAUDE_DESKTOP_EXTENDED_CONTEXT_WINDOW
     } else {
@@ -782,6 +799,7 @@ pub(crate) fn resolve_claude_code_model_mappings(
         max_context_tokens,
         auto_compact_pct: requested.auto_compact_pct,
         disable_auto_compact: requested.disable_auto_compact,
+        effort_level,
     }))
 }
 
@@ -1201,6 +1219,7 @@ pub(crate) fn append_agent_model_option(
         alias,
         is_alias,
         context_window,
+        reasoning_levels: Vec::new(),
     });
 }
 

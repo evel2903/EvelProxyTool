@@ -8,6 +8,7 @@ export type ModelOption = {
   alias?: string;
   isAlias?: boolean;
   contextWindow?: number;
+  reasoningLevels?: string[];
   thinking?: Record<string, unknown>;
 };
 export type ModelProvider = 'gemini' | 'codex' | 'claude' | 'meta' | 'openai';

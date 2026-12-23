@@ -3,6 +3,7 @@ import {
   combineModelAliasEntries,
   combineModelAliasSources,
   defaultModelAlias,
+  thinkingAliasEffortPreview,
   thinkingAliasSourceKindLabel,
   uniqueModelAlias,
 } from '../src/pages/ThinkingAliasesPage';
@@ -30,8 +31,37 @@ describe('思考别名', () => {
   test('区分同名模型的接入来源', () => {
     expect(thinkingAliasSourceKindLabel('codex-oauth')).toBe('Codex OAuth');
     expect(thinkingAliasSourceKindLabel('codex-api')).toBe('Codex API');
+    expect(thinkingAliasSourceKindLabel('claude-oauth')).toBe('Claude OAuth');
+    expect(thinkingAliasSourceKindLabel('claude-api')).toBe('Claude API');
+    expect(thinkingAliasSourceKindLabel('antigravity-oauth')).toBe('Antigravity OAuth');
+    expect(thinkingAliasSourceKindLabel('gemini-api')).toBe('Gemini API');
+    expect(thinkingAliasSourceKindLabel('aistudio-oauth')).toBe('AI Studio OAuth');
+    expect(thinkingAliasSourceKindLabel('vertex-oauth')).toBe('Vertex OAuth');
+    expect(thinkingAliasSourceKindLabel('xai-oauth')).toBe('xAI OAuth');
+    expect(thinkingAliasSourceKindLabel('kimi-oauth')).toBe('Kimi OAuth');
+    expect(thinkingAliasSourceKindLabel('meta-oauth')).toBe('Muse (Meta) OAuth');
+    expect(thinkingAliasSourceKindLabel('meta-api')).toBe('Muse (Meta) API');
     expect(thinkingAliasSourceKindLabel('openai-compatible')).toBe('OpenAI 兼容');
     expect(thinkingAliasSourceKindLabel('custom')).toBe('其他来源');
+  });
+
+  test('按平台协议展示正确的思考强度覆盖预览', () => {
+    expect(thinkingAliasEffortPreview('codex', 'xhigh')).toBe('reasoning.effort = xhigh');
+    expect(thinkingAliasEffortPreview('openai', 'high')).toBe('reasoning_effort = high');
+    expect(thinkingAliasEffortPreview('claude', 'max')).toBe('output_config.effort = max');
+    expect(thinkingAliasEffortPreview('claude', 'none')).toBe('thinking.type = disabled');
+    expect(thinkingAliasEffortPreview('gemini', 'high'))
+      .toBe('generationConfig.thinkingConfig.thinkingLevel = high');
+    expect(thinkingAliasEffortPreview('gemini', 'none'))
+      .toBe('generationConfig.thinkingConfig.thinkingBudget = 0');
+    expect(thinkingAliasEffortPreview('gemini', 'auto'))
+      .toBe('generationConfig.thinkingConfig.thinkingBudget = -1');
+    expect(thinkingAliasEffortPreview('antigravity', 'max'))
+      .toBe('request.generationConfig.thinkingConfig.thinkingLevel = max');
+    expect(thinkingAliasEffortPreview('antigravity', 'none'))
+      .toBe('request.generationConfig.thinkingConfig.thinkingBudget = 0');
+    expect(thinkingAliasEffortPreview('xai', 'high')).toBe('reasoning.effort = high');
+    expect(thinkingAliasEffortPreview('claude', '')).toBe('');
   });
 });
 

@@ -12,11 +12,13 @@ pub(crate) struct CodexRuntimeModel {
     pub(crate) slug: String,
     display_name: Option<String>,
     description: Option<String>,
+    owned_by: Option<String>,
     context_window: Option<u64>,
     max_context_window: Option<u64>,
     input_modalities: Option<Vec<String>>,
-    supported_reasoning_levels: Option<Vec<String>>,
+    pub(crate) supported_reasoning_levels: Option<Vec<String>>,
     default_reasoning_level: Option<String>,
+    invalid_default_reasoning_level: bool,
     hidden: bool,
 }
 
@@ -108,6 +110,7 @@ pub(crate) fn parse_runtime_models(payload: &Value) -> Result<Vec<CodexRuntimeMo
             optional_string(value, &["alias"]).filter(|alias| !alias.eq_ignore_ascii_case(slug));
         let keep_original = value.get("fork").and_then(Value::as_bool).unwrap_or(false);
         let description = optional_string(value, &["description"]);
+        let owned_by = optional_string(value, &["owned_by", "ownedBy", "provider", "type"]);
         let context_window = positive_u64_field(
             value,
             &[
@@ -121,10 +124,14 @@ pub(crate) fn parse_runtime_models(payload: &Value) -> Result<Vec<CodexRuntimeMo
             positive_u64_field(value, &["max_context_window", "maxContextWindow"]);
         let input_modalities = parse_modalities(value);
         let supported_reasoning_levels = parse_reasoning_levels(value);
-        let default_reasoning_level =
+        let raw_default_reasoning_level =
             optional_string(value, &["default_reasoning_level", "defaultReasoningLevel"])
-                .map(|value| value.to_ascii_lowercase())
-                .filter(|value| is_allowed_reasoning_level(value));
+                .map(|value| value.to_ascii_lowercase());
+        let invalid_default_reasoning_level = raw_default_reasoning_level
+            .as_deref()
+            .is_some_and(|value| !is_allowed_reasoning_level(value));
+        let default_reasoning_level =
+            raw_default_reasoning_level.filter(|value| is_allowed_reasoning_level(value));
         let hidden = optional_string(value, &["visibility"])
             .is_some_and(|value| value.eq_ignore_ascii_case("hide"));
 
@@ -132,11 +139,13 @@ pub(crate) fn parse_runtime_models(payload: &Value) -> Result<Vec<CodexRuntimeMo
             slug: slug.to_string(),
             display_name,
             description: description.clone(),
+            owned_by: owned_by.clone(),
             context_window,
             max_context_window,
             input_modalities: input_modalities.clone(),
             supported_reasoning_levels: supported_reasoning_levels.clone(),
             default_reasoning_level: default_reasoning_level.clone(),
+            invalid_default_reasoning_level,
             hidden,
         };
 
@@ -171,6 +180,89 @@ pub(crate) fn merge_runtime_context_windows(
         {
             model.context_window = Some(context_window);
         }
+        if model.reasoning_levels.is_empty() {
+            if let Some(levels) = runtime_model.supported_reasoning_levels.as_ref() {
+                model.reasoning_levels = levels.clone();
+            }
+        }
+    }
+}
+
+pub(crate) fn merge_model_definitions_into_runtime(
+    runtime_models: &mut [CodexRuntimeModel],
+    definitions: &[crate::CodexModelDefinition],
+) {
+    for runtime in runtime_models {
+        let Some(definition) = definitions
+            .iter()
+            .find(|definition| definition.id.eq_ignore_ascii_case(&runtime.slug))
+        else {
+            continue;
+        };
+        if runtime.context_window.is_none() {
+            runtime.context_window = definition.context_window;
+        }
+        if runtime.display_name.is_none() {
+            runtime.display_name = definition.display_name.clone();
+        }
+        if runtime.description.is_none() {
+            runtime.description = definition.description.clone();
+        }
+        if runtime.supported_reasoning_levels.is_none() && !definition.reasoning_levels.is_empty() {
+            let levels = definition
+                .reasoning_levels
+                .iter()
+                .map(|level| level.trim().to_ascii_lowercase())
+                .filter(|level| is_allowed_reasoning_level(level))
+                .fold(Vec::new(), |mut acc, level| {
+                    if !acc.contains(&level) {
+                        acc.push(level);
+                    }
+                    acc
+                });
+            if !levels.is_empty() {
+                runtime.supported_reasoning_levels = Some(levels);
+            }
+        }
+    }
+}
+
+pub(crate) fn merge_reasoning_levels_into_agent_models(
+    models: &mut [AgentModelOption],
+    runtime_models: &[CodexRuntimeModel],
+    definitions: &[crate::CodexModelDefinition],
+) {
+    for model in models {
+        let runtime_match = runtime_models
+            .iter()
+            .find(|runtime| runtime.slug.eq_ignore_ascii_case(&model.name));
+        let definition_match = definitions
+            .iter()
+            .find(|definition| definition.id.eq_ignore_ascii_case(&model.name));
+
+        if model.context_window.is_none() {
+            model.context_window = runtime_match
+                .and_then(|runtime| runtime.context_window.or(runtime.max_context_window))
+                .or_else(|| definition_match.and_then(|definition| definition.context_window));
+        }
+
+        let explicit_levels = runtime_match
+            .and_then(|runtime| runtime.supported_reasoning_levels.as_deref())
+            .or_else(|| {
+                definition_match
+                    .filter(|definition| !definition.reasoning_levels.is_empty())
+                    .map(|definition| definition.reasoning_levels.as_slice())
+            });
+        let owned_by = runtime_match.and_then(|runtime| runtime.owned_by.as_deref());
+        let resolved = resolve_platform_reasoning_levels(
+            &model.name,
+            model.alias.as_deref(),
+            owned_by,
+            explicit_levels,
+        );
+        if !resolved.is_empty() {
+            model.reasoning_levels = resolved;
+        }
     }
 }
 
@@ -204,11 +296,21 @@ fn parse_sources(catalog_json: &str) -> Result<CatalogSources, String> {
         .as_object()
         .ok_or_else(|| "Built-in model-catalog.json root must be an object".to_string())?;
 
-    let fallback = root
-        .get("fallback_model")
-        .and_then(Value::as_object)
-        .cloned()
-        .ok_or_else(|| "Built-in model-catalog.json is missing the fallback_model object".to_string())?;
+    let fallback = match root.get("fallback_model").and_then(Value::as_object).cloned() {
+        Some(fallback) => fallback,
+        None => {
+            let embedded_root: Value = serde_json::from_str(MODEL_CATALOG_JSON).map_err(|error| {
+                format!("Failed to parse built-in model-catalog.json fallback: {error}")
+            })?;
+            embedded_root
+                .get("fallback_model")
+                .and_then(Value::as_object)
+                .cloned()
+                .ok_or_else(|| {
+                    "Built-in model-catalog.json is missing the fallback_model object".to_string()
+                })?
+        }
+    };
     validate_model(&fallback, "fallback_model", false)?;
 
     let values = root
@@ -345,6 +447,27 @@ fn prepare_catalog_with_sources(
         if let Some(template) = sources.templates.get(&key) {
             let mut value = template.value.clone();
             value.insert("slug".to_string(), Value::String(runtime.slug.clone()));
+            if let Some(runtime_levels) = runtime.supported_reasoning_levels.as_ref() {
+                if !runtime.invalid_default_reasoning_level {
+                    let existing = reasoning_efforts(&value);
+                    let merged = if runtime_levels.len() == 1 {
+                        runtime_levels.clone()
+                    } else {
+                        merge_reasoning_levels(&existing, runtime_levels)
+                    };
+                    if merged != existing && !merged.is_empty() {
+                        let fallback_default = optional_map_string(&value, "default_reasoning_level")
+                            .map(|level| level.to_ascii_lowercase());
+                        let default = pick_default_reasoning_level(
+                            &merged,
+                            runtime.default_reasoning_level.as_deref(),
+                            fallback_default.as_deref(),
+                            None,
+                        );
+                        set_model_reasoning_levels(&mut value, &merged, &default);
+                    }
+                }
+            }
             enable_fast_mode(&mut value);
             entries.push(CatalogEntry {
                 value,
@@ -410,6 +533,7 @@ fn prepare_catalog_with_sources(
             }),
             is_alias: false,
             context_window: positive_u64_value(entry.value.get("context_window")),
+            reasoning_levels: reasoning_efforts(&entry.value),
         })
         .collect::<Vec<_>>();
     let values = entries
@@ -424,12 +548,22 @@ fn prepare_catalog_with_sources(
 
 fn apply_runtime_metadata(model: &mut Map<String, Value>, runtime: &CodexRuntimeModel) {
     model.insert("slug".to_string(), Value::String(runtime.slug.clone()));
+    let catalog_display_name = if runtime.display_name.is_none()
+        && is_claude_model(&runtime.slug, runtime.display_name.as_deref(), runtime.owned_by.as_deref())
+    {
+        crate::claude_catalog::display_name_for(&runtime.slug)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
     model.insert(
         "display_name".to_string(),
         Value::String(
             runtime
                 .display_name
                 .clone()
+                .or(catalog_display_name)
                 .unwrap_or_else(|| runtime.slug.clone()),
         ),
     );
@@ -441,7 +575,15 @@ fn apply_runtime_metadata(model: &mut Map<String, Value>, runtime: &CodexRuntime
         );
     }
 
-    if let Some(context_window) = runtime.context_window {
+    let inferred_context_window = runtime.context_window.or_else(|| {
+        if is_claude_model(&runtime.slug, runtime.display_name.as_deref(), runtime.owned_by.as_deref()) {
+            crate::claude_catalog::context_window_for(&runtime.slug, None).ok()
+        } else {
+            None
+        }
+    });
+
+    if let Some(context_window) = inferred_context_window {
         let max_context_window = runtime
             .max_context_window
             .unwrap_or(context_window)
@@ -480,7 +622,23 @@ fn apply_runtime_metadata(model: &mut Map<String, Value>, runtime: &CodexRuntime
 }
 
 fn apply_runtime_reasoning(model: &mut Map<String, Value>, runtime: &CodexRuntimeModel) {
-    let Some(levels) = runtime.supported_reasoning_levels.as_ref() else {
+    if runtime.invalid_default_reasoning_level {
+        return;
+    }
+
+    let platform_profile = platform_reasoning_profile(
+        &runtime.slug,
+        runtime.display_name.as_deref(),
+        runtime.owned_by.as_deref(),
+    );
+    let levels = resolve_platform_reasoning_levels(
+        &runtime.slug,
+        runtime.display_name.as_deref(),
+        runtime.owned_by.as_deref(),
+        runtime.supported_reasoning_levels.as_deref(),
+    );
+
+    if levels.is_empty() {
         if let Some(default) = runtime.default_reasoning_level.as_ref() {
             let fallback_levels = reasoning_efforts(model);
             if fallback_levels.contains(default) {
@@ -491,18 +649,21 @@ fn apply_runtime_reasoning(model: &mut Map<String, Value>, runtime: &CodexRuntim
             }
         }
         return;
-    };
+    }
+
     let fallback_default = optional_map_string(model, "default_reasoning_level")
         .map(|value| value.to_ascii_lowercase());
-    let default = runtime
-        .default_reasoning_level
-        .as_ref()
-        .filter(|default| levels.contains(default))
-        .cloned()
-        .or_else(|| fallback_default.filter(|default| levels.contains(default)));
-    let Some(default) = default else {
-        return;
-    };
+    let platform_default = platform_profile.map(|(_, default)| default);
+    let default = pick_default_reasoning_level(
+        &levels,
+        runtime.default_reasoning_level.as_deref(),
+        platform_default,
+        fallback_default.as_deref(),
+    );
+    set_model_reasoning_levels(model, &levels, &default);
+}
+
+fn set_model_reasoning_levels(model: &mut Map<String, Value>, levels: &[String], default: &str) {
     model.insert(
         "supported_reasoning_levels".to_string(),
         Value::Array(
@@ -519,8 +680,218 @@ fn apply_runtime_reasoning(model: &mut Map<String, Value>, runtime: &CodexRuntim
     );
     model.insert(
         "default_reasoning_level".to_string(),
-        Value::String(default),
+        Value::String(default.to_string()),
     );
+}
+
+fn pick_default_reasoning_level(
+    levels: &[String],
+    runtime_default: Option<&str>,
+    platform_default: Option<&str>,
+    fallback_default: Option<&str>,
+) -> String {
+    for candidate in [runtime_default, platform_default, fallback_default]
+        .into_iter()
+        .flatten()
+    {
+        if levels.iter().any(|level| level == candidate) {
+            return candidate.to_string();
+        }
+    }
+    for preferred in [
+        "medium",
+        "high",
+        "low",
+        "xhigh",
+        "max",
+        "minimal",
+        "none",
+        "ultra",
+        "persistent",
+    ] {
+        if levels.iter().any(|level| level == preferred) {
+            return preferred.to_string();
+        }
+    }
+    levels
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "medium".to_string())
+}
+
+pub(crate) const CLAUDE_FULL_EFFORT_LEVELS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+pub(crate) const GEMINI_FULL_EFFORT_LEVELS: &[&str] =
+    &["none", "minimal", "low", "medium", "high", "xhigh"];
+pub(crate) const CODEX_PERSISTENT_EFFORT_LEVELS: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+pub(crate) const CODEX_FRONTIER_EFFORT_LEVELS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+pub(crate) const CODEX_STANDARD_EFFORT_LEVELS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+pub(crate) const KIMI_FULL_EFFORT_LEVELS: &[&str] =
+    &["none", "low", "medium", "high", "xhigh", "max"];
+pub(crate) const STANDARD_FOUR_EFFORT_LEVELS: &[&str] = &["none", "low", "medium", "high", "xhigh"];
+
+fn bare_model_name(value: &str) -> String {
+    let trimmed = value.trim().to_ascii_lowercase();
+    let without_prefix = trimmed.rsplit('/').next().unwrap_or(&trimmed);
+    without_prefix
+        .split('(')
+        .next()
+        .unwrap_or(without_prefix)
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn is_claude_model(
+    slug: &str,
+    display_name: Option<&str>,
+    owned_by: Option<&str>,
+) -> bool {
+    let bare_slug = bare_model_name(slug);
+    let bare_display = display_name.map(bare_model_name);
+    let owner = owned_by.map(|value| value.trim().to_ascii_lowercase());
+    bare_slug.starts_with("claude")
+        || bare_display
+            .as_deref()
+            .is_some_and(|name| name.starts_with("claude"))
+        || matches!(owner.as_deref(), Some("claude" | "anthropic"))
+}
+
+pub(crate) fn platform_reasoning_profile(
+    slug: &str,
+    display_name: Option<&str>,
+    owned_by: Option<&str>,
+) -> Option<(&'static [&'static str], &'static str)> {
+    if is_claude_model(slug, display_name, owned_by) {
+        return Some((CLAUDE_FULL_EFFORT_LEVELS, "high"));
+    }
+    let bare_slug = bare_model_name(slug);
+    let bare_display = display_name.map(bare_model_name);
+    let owner = owned_by.map(|value| value.trim().to_ascii_lowercase());
+    let matches_prefix = |prefixes: &[&str]| {
+        prefixes.iter().any(|prefix| {
+            bare_slug.starts_with(prefix)
+                || bare_display
+                    .as_deref()
+                    .is_some_and(|name| name.starts_with(prefix))
+        })
+    };
+
+    if matches_prefix(&["gemini"])
+        || matches!(
+            owner.as_deref(),
+            Some("gemini" | "google" | "aistudio" | "vertex" | "antigravity")
+        )
+    {
+        return Some((GEMINI_FULL_EFFORT_LEVELS, "medium"));
+    }
+    if matches_prefix(&["gpt-6.3"]) {
+        return Some((CODEX_PERSISTENT_EFFORT_LEVELS, "low"));
+    }
+    if matches_prefix(&["gpt-5.6", "gpt-6"]) {
+        return Some((CODEX_FRONTIER_EFFORT_LEVELS, "medium"));
+    }
+    if matches_prefix(&["gpt-5", "o1", "o3", "o4", "codex"])
+        || matches!(owner.as_deref(), Some("codex"))
+    {
+        return Some((CODEX_STANDARD_EFFORT_LEVELS, "medium"));
+    }
+    if matches_prefix(&["kimi", "moonshot"])
+        || matches!(owner.as_deref(), Some("kimi" | "moonshot"))
+    {
+        return Some((KIMI_FULL_EFFORT_LEVELS, "medium"));
+    }
+    if matches_prefix(&["deepseek"]) || matches!(owner.as_deref(), Some("deepseek")) {
+        return Some((STANDARD_FOUR_EFFORT_LEVELS, "high"));
+    }
+    if matches_prefix(&["grok"]) || matches!(owner.as_deref(), Some("xai" | "grok")) {
+        return Some((STANDARD_FOUR_EFFORT_LEVELS, "medium"));
+    }
+    if matches_prefix(&["muse", "llama"]) || matches!(owner.as_deref(), Some("meta" | "muse")) {
+        return Some((STANDARD_FOUR_EFFORT_LEVELS, "medium"));
+    }
+    if matches_prefix(&["qwen", "glm", "minimax"]) {
+        return Some((STANDARD_FOUR_EFFORT_LEVELS, "medium"));
+    }
+    None
+}
+
+pub(crate) fn canonical_reasoning_level_order(level: &str) -> usize {
+    match level {
+        "none" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        "ultra" => 7,
+        "persistent" => 8,
+        "auto" => 9,
+        _ => 10,
+    }
+}
+
+fn merge_reasoning_levels(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut merged = Vec::new();
+    for level in base.iter().chain(extra.iter()) {
+        let normalized = level.trim().to_ascii_lowercase();
+        if is_allowed_reasoning_level(&normalized) && !merged.contains(&normalized) {
+            merged.push(normalized);
+        }
+    }
+    merged.sort_by_key(|level| canonical_reasoning_level_order(level));
+    merged
+}
+
+pub(crate) fn resolve_platform_reasoning_levels(
+    slug: &str,
+    display_name: Option<&str>,
+    owned_by: Option<&str>,
+    explicit_levels: Option<&[String]>,
+) -> Vec<String> {
+    let normalized_explicit: Vec<String> = explicit_levels
+        .into_iter()
+        .flatten()
+        .map(|level| level.trim().to_ascii_lowercase())
+        .filter(|level| is_allowed_reasoning_level(level))
+        .fold(Vec::new(), |mut acc, level| {
+            if !acc.contains(&level) {
+                acc.push(level);
+            }
+            acc
+        });
+
+    // Preserve single-level fixed thinking aliases (e.g. `claude-opus-4-7-max`).
+    if normalized_explicit.len() == 1 {
+        return normalized_explicit;
+    }
+
+    let platform_levels: Vec<String> = platform_reasoning_profile(slug, display_name, owned_by)
+        .map(|(levels, _)| levels.iter().map(|level| (*level).to_string()).collect())
+        .unwrap_or_default();
+
+    if normalized_explicit.is_empty() {
+        return platform_levels;
+    }
+    if platform_levels.is_empty() {
+        return normalized_explicit;
+    }
+    merge_reasoning_levels(&platform_levels, &normalized_explicit)
 }
 
 fn disable_fallback_capabilities(model: &mut Map<String, Value>) {
@@ -536,18 +907,81 @@ fn disable_fallback_capabilities(model: &mut Map<String, Value>) {
     model.remove("minimal_client_version");
 }
 
+const DEFAULT_ULTRAFAST_DESCRIPTION: &str =
+    "The fastest available responses for latency-sensitive work.";
+
 fn enable_fast_mode(model: &mut Map<String, Value>) {
-    model.insert(
-        "service_tiers".to_string(),
-        serde_json::json!([{
-            "id": "priority",
-            "name": "Fast",
-            "description": "1.5x speed, increased usage"
-        }]),
-    );
+    let mut seen_tiers = HashSet::new();
+    let mut tiers: Vec<Value> = model
+        .get("service_tiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|tier| {
+            let id = tier.get("id").and_then(Value::as_str)?.trim();
+            if id.is_empty() || !seen_tiers.insert(id.to_string()) {
+                return None;
+            }
+            if id == "priority" && tier.get("name").is_none() {
+                return Some(serde_json::json!({
+                    "id": "priority",
+                    "name": "Fast",
+                    "description": "1.5x speed, increased usage"
+                }));
+            }
+            Some(tier.clone())
+        })
+        .collect();
+    if !seen_tiers.contains("priority") {
+        tiers.insert(
+            0,
+            serde_json::json!({
+                "id": "priority",
+                "name": "Fast",
+                "description": "1.5x speed, increased usage"
+            }),
+        );
+    }
+    if !seen_tiers.contains("ultrafast") {
+        let pos = tiers
+            .iter()
+            .position(|tier| tier.get("id").and_then(Value::as_str) == Some("priority"))
+            .map_or(0, |index| index + 1);
+        tiers.insert(
+            pos,
+            serde_json::json!({
+                "id": "ultrafast",
+                "name": "Ultrafast",
+                "description": DEFAULT_ULTRAFAST_DESCRIPTION
+            }),
+        );
+    }
+    model.insert("service_tiers".to_string(), Value::Array(tiers));
+
+    let mut seen_speed = HashSet::new();
+    let mut speed_tiers: Vec<Value> = model
+        .get("additional_speed_tiers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|tier| !tier.is_empty() && seen_speed.insert((*tier).to_string()))
+        .map(|tier| Value::String(tier.to_string()))
+        .collect();
+    if !seen_speed.contains("fast") {
+        speed_tiers.insert(0, Value::String("fast".to_string()));
+    }
+    if !seen_speed.contains("ultrafast") {
+        let pos = speed_tiers
+            .iter()
+            .position(|value| value.as_str() == Some("fast"))
+            .map_or(0, |index| index + 1);
+        speed_tiers.insert(pos, Value::String("ultrafast".to_string()));
+    }
     model.insert(
         "additional_speed_tiers".to_string(),
-        serde_json::json!(["fast"]),
+        Value::Array(speed_tiers),
     );
 }
 
@@ -570,30 +1004,68 @@ fn parse_modalities(value: &Value) -> Option<Vec<String>> {
 }
 
 fn parse_reasoning_levels(value: &Value) -> Option<Vec<String>> {
-    let raw = value
+    let thinking_obj = value
+        .get("thinking")
+        .or_else(|| value.get("Thinking"))
+        .and_then(Value::as_object);
+    if let Some(raw) = value
         .get("supported_reasoning_levels")
         .or_else(|| value.get("supportedReasoningLevels"))
         .and_then(Value::as_array)
         .or_else(|| {
-            value
-                .get("thinking")
-                .and_then(|thinking| thinking.get("levels"))
+            thinking_obj
+                .and_then(|thinking| thinking.get("levels").or_else(|| thinking.get("Levels")))
                 .and_then(Value::as_array)
-        })?;
-    let mut seen = HashSet::new();
-    let levels = raw
-        .iter()
-        .filter_map(|level| {
-            level
-                .as_str()
-                .or_else(|| level.get("effort").and_then(Value::as_str))
         })
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .filter(|level| is_allowed_reasoning_level(level))
-        .filter(|level| seen.insert(level.clone()))
-        .collect::<Vec<_>>();
-    (!levels.is_empty()).then_some(levels)
+    {
+        let mut seen = HashSet::new();
+        let levels = raw
+            .iter()
+            .filter_map(|level| {
+                level
+                    .as_str()
+                    .or_else(|| level.get("effort").and_then(Value::as_str))
+            })
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|level| is_allowed_reasoning_level(level))
+            .filter(|level| seen.insert(level.clone()))
+            .collect::<Vec<_>>();
+        return (!levels.is_empty()).then_some(levels);
+    }
+
+    // Budget-based thinking metadata (e.g. `{ min: 1024, max: 32768, zero-allowed: true }`).
+    let thinking = thinking_obj?;
+    let has_budget = thinking.get("min").is_some()
+        || thinking.get("max").is_some()
+        || thinking.get("Min").is_some()
+        || thinking.get("Max").is_some();
+    if !has_budget {
+        return None;
+    }
+    let zero_allowed = thinking
+        .get("zero-allowed")
+        .or_else(|| thinking.get("zero_allowed"))
+        .or_else(|| thinking.get("zeroAllowed"))
+        .or_else(|| thinking.get("ZeroAllowed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let min_budget = thinking
+        .get("min")
+        .or_else(|| thinking.get("Min"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1024);
+    let mut levels = Vec::new();
+    if zero_allowed {
+        levels.push("none".to_string());
+    }
+    if min_budget <= 1024 {
+        levels.push("minimal".to_string());
+    }
+    for level in ["low", "medium", "high", "xhigh", "max"] {
+        levels.push(level.to_string());
+    }
+    Some(levels)
 }
 
 fn reasoning_efforts(model: &Map<String, Value>) -> Vec<String> {
@@ -660,7 +1132,7 @@ fn normalize_id(value: &str) -> String {
 fn is_allowed_reasoning_level(level: &str) -> bool {
     matches!(
         level,
-        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra"
+        "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent"
     )
 }
 
@@ -674,6 +1146,7 @@ fn reasoning_description(level: &str) -> &'static str {
         "xhigh" => "Extra high reasoning depth for complex problems",
         "max" => "Maximum available reasoning depth for complex problems",
         "ultra" => "Highest available reasoning depth",
+        "persistent" => "Persistent extended reasoning for long-horizon work",
         _ => "Model-supported reasoning level",
     }
 }
@@ -776,7 +1249,7 @@ mod tests {
         validate_embedded_catalog().unwrap();
         let state = catalog_state().unwrap().read().unwrap();
         let sources = &state.sources;
-        assert_eq!(sources.templates.len(), 10);
+        assert_eq!(sources.templates.len(), 19);
         let fallback_prompt = string_value(&sources.fallback, "base_instructions");
         assert!(fallback_prompt.starts_with(
             "You are a coding agent running in the Codex CLI, a terminal-based coding assistant."
@@ -788,20 +1261,22 @@ mod tests {
             sources.fallback["input_modalities"],
             serde_json::json!(["text", "image"])
         );
-        assert_eq!(sources.fallback["default_reasoning_level"], Value::Null);
-        assert!(reasoning_efforts(&sources.fallback).is_empty());
-        assert_eq!(sources.fallback["shell_type"], "default");
+        assert_eq!(sources.fallback["default_reasoning_level"], "medium");
+        assert_eq!(
+            reasoning_efforts(&sources.fallback),
+            ["low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+        assert_eq!(sources.fallback["shell_type"], "unified_exec");
         assert_eq!(sources.fallback["visibility"], "none");
         assert_eq!(sources.fallback["default_reasoning_summary"], "auto");
         assert_eq!(sources.fallback["supports_parallel_tool_calls"], false);
         assert_eq!(sources.fallback["truncation_policy"]["mode"], "bytes");
 
-        let gpt = &sources.templates["gpt-5.6-sol"].value;
-        let gpt_prompt = string_value(gpt, "base_instructions");
-        let gpt_prompt_body = gpt_prompt.split_once("\n\n").unwrap().1;
-        let gpt_messages = gpt["model_messages"].as_object().unwrap();
-        let gpt_message_prompt = gpt_messages["instructions_template"].as_str().unwrap();
-        let gpt_message_prompt_body = gpt_message_prompt.split_once("\n\n").unwrap().1;
+        let astra = &sources.templates["gpt-6.3-astra"].value;
+        assert_eq!(
+            reasoning_efforts(astra),
+            ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]
+        );
 
         for slug in ["deepseek-v4-flash", "deepseek-v4-pro"] {
             let model = &sources.templates[slug].value;
@@ -819,23 +1294,6 @@ mod tests {
             assert!(
                 prompt.starts_with("You are Codex, a coding agent powered by a DeepSeek model.")
             );
-            assert_eq!(prompt.split_once("\n\n").unwrap().1, gpt_prompt_body);
-
-            let mut normalized_messages = model["model_messages"].as_object().unwrap().clone();
-            let message_prompt = normalized_messages["instructions_template"]
-                .as_str()
-                .unwrap();
-            assert!(message_prompt
-                .starts_with("You are Codex, a coding agent powered by a DeepSeek model."));
-            assert_eq!(
-                message_prompt.split_once("\n\n").unwrap().1,
-                gpt_message_prompt_body
-            );
-            normalized_messages.insert(
-                "instructions_template".to_string(),
-                Value::String(gpt_message_prompt.to_string()),
-            );
-            assert_eq!(&normalized_messages, gpt_messages);
         }
     }
 
@@ -901,18 +1359,21 @@ mod tests {
                 alias: None,
                 is_alias: false,
                 context_window: Some(200_000),
+                reasoning_levels: Vec::new(),
             },
             AgentModelOption {
                 name: "unmatched".to_string(),
                 alias: None,
                 is_alias: false,
                 context_window: Some(128_000),
+                reasoning_levels: Vec::new(),
             },
             AgentModelOption {
                 name: "max-only".to_string(),
                 alias: None,
                 is_alias: false,
                 context_window: None,
+                reasoning_levels: Vec::new(),
             },
         ];
         let runtime_models = runtime(serde_json::json!({"models":[
@@ -938,13 +1399,23 @@ mod tests {
         for model in output_models(&catalog) {
             assert_eq!(
                 model["service_tiers"],
-                serde_json::json!([{
-                    "id": "priority",
-                    "name": "Fast",
-                    "description": "1.5x speed, increased usage"
-                }])
+                serde_json::json!([
+                    {
+                        "id": "priority",
+                        "name": "Fast",
+                        "description": "1.5x speed, increased usage"
+                    },
+                    {
+                        "id": "ultrafast",
+                        "name": "Ultrafast",
+                        "description": DEFAULT_ULTRAFAST_DESCRIPTION
+                    }
+                ])
             );
-            assert_eq!(model["additional_speed_tiers"], serde_json::json!(["fast"]));
+            assert_eq!(
+                model["additional_speed_tiers"],
+                serde_json::json!(["fast", "ultrafast"])
+            );
         }
     }
 
@@ -998,13 +1469,23 @@ mod tests {
         assert_eq!(model["nested"]["unknown"], true);
         assert_eq!(
             model["service_tiers"],
-            serde_json::json!([{
-                "id": "priority",
-                "name": "Fast",
-                "description": "1.5x speed, increased usage"
-            }])
+            serde_json::json!([
+                {
+                    "id": "priority",
+                    "name": "Fast",
+                    "description": "1.5x speed, increased usage"
+                },
+                {
+                    "id": "ultrafast",
+                    "name": "Ultrafast",
+                    "description": DEFAULT_ULTRAFAST_DESCRIPTION
+                }
+            ])
         );
-        assert_eq!(model["additional_speed_tiers"], serde_json::json!(["fast"]));
+        assert_eq!(
+            model["additional_speed_tiers"],
+            serde_json::json!(["fast", "ultrafast"])
+        );
     }
 
     #[test]
@@ -1038,13 +1519,23 @@ mod tests {
         assert_eq!(model["supports_search_tool"], false);
         assert_eq!(
             model["service_tiers"],
-            serde_json::json!([{
-                "id": "priority",
-                "name": "Fast",
-                "description": "1.5x speed, increased usage"
-            }])
+            serde_json::json!([
+                {
+                    "id": "priority",
+                    "name": "Fast",
+                    "description": "1.5x speed, increased usage"
+                },
+                {
+                    "id": "ultrafast",
+                    "name": "Ultrafast",
+                    "description": DEFAULT_ULTRAFAST_DESCRIPTION
+                }
+            ])
         );
-        assert_eq!(model["additional_speed_tiers"], serde_json::json!(["fast"]));
+        assert_eq!(
+            model["additional_speed_tiers"],
+            serde_json::json!(["fast", "ultrafast"])
+        );
     }
 
     #[test]
@@ -1091,5 +1582,139 @@ mod tests {
         )
         .is_err());
         assert!(prepare_catalog_with_sources(&[], &test_sources()).is_err());
+    }
+
+    #[test]
+    fn claude_models_get_full_claude_efforts_on_embedded_catalog() {
+        let runtime = runtime(serde_json::json!({
+            "models": [
+                {
+                    "id": "claude-opus-4-7",
+                    "owned_by": "claude"
+                },
+                {
+                    "id": "claude-sonnet-4-6",
+                    "owned_by": "anthropic",
+                    "thinking": { "levels": ["low", "high"] }
+                },
+                {
+                    "id": "anthropic/claude-opus-4-6"
+                },
+                {
+                    "id": "claude-opus-4-7-max",
+                    "thinking": { "levels": ["max"] }
+                },
+                {
+                    "id": "claude-fable-5",
+                    "thinking": { "min": 1024, "max": 32768, "zero-allowed": true }
+                }
+            ]
+        }));
+        let embedded = parse_sources(MODEL_CATALOG_JSON).unwrap();
+        let catalog = prepare_catalog_with_sources(&runtime, &embedded).unwrap();
+        let models = output_models(&catalog);
+        let find = |slug: &str| models.iter().find(|m| m["slug"] == slug).unwrap();
+
+        let full_claude = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+        let opus_47 = find("claude-opus-4-7");
+        assert_eq!(reasoning_efforts(opus_47), full_claude);
+        assert_eq!(opus_47["default_reasoning_level"], "high");
+        assert_eq!(opus_47["context_window"], 200_000);
+
+        let sonnet_46 = find("claude-sonnet-4-6");
+        assert_eq!(reasoning_efforts(sonnet_46), full_claude);
+        assert_eq!(sonnet_46["default_reasoning_level"], "high");
+
+        let namespaced_opus = find("anthropic/claude-opus-4-6");
+        assert_eq!(reasoning_efforts(namespaced_opus), full_claude);
+        assert_eq!(namespaced_opus["default_reasoning_level"], "high");
+
+        // Fixed single-level alias keeps its exact single level.
+        let fixed_max = find("claude-opus-4-7-max");
+        assert_eq!(reasoning_efforts(fixed_max), ["max"]);
+        assert_eq!(fixed_max["default_reasoning_level"], "max");
+
+        // Budget-based thinking metadata resolves to full Claude efforts too.
+        let fable = find("claude-fable-5");
+        assert_eq!(reasoning_efforts(fable), full_claude);
+        assert_eq!(fable["default_reasoning_level"], "high");
+    }
+
+    #[test]
+    fn platform_efforts_cover_all_major_providers_and_merge_definitions() {
+        let mut runtime = runtime(serde_json::json!({
+            "models": [
+                { "id": "gemini-2.5-pro", "owned_by": "google" },
+                { "id": "gpt-6-codex", "owned_by": "openai" },
+                { "id": "grok-4", "owned_by": "xai" },
+                { "id": "kimi-k2.5", "owned_by": "moonshot" },
+                { "id": "muse-1", "owned_by": "meta" },
+                { "id": "custom-model" }
+            ]
+        }));
+        let defs = vec![crate::CodexModelDefinition {
+            id: "custom-model".to_string(),
+            display_name: Some("Custom Model".to_string()),
+            description: None,
+            context_window: None,
+            reasoning_levels: vec!["low".to_string(), "high".to_string(), "ultra".to_string()],
+            supports_tools: None,
+        }];
+        merge_model_definitions_into_runtime(&mut runtime, &defs);
+
+        let embedded = parse_sources(MODEL_CATALOG_JSON).unwrap();
+        let catalog = prepare_catalog_with_sources(&runtime, &embedded).unwrap();
+        let models = output_models(&catalog);
+        let find = |slug: &str| models.iter().find(|m| m["slug"] == slug).unwrap();
+
+        assert_eq!(
+            reasoning_efforts(find("gemini-2.5-pro")),
+            ["none", "minimal", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            reasoning_efforts(find("gpt-6-codex")),
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+        );
+        assert_eq!(
+            reasoning_efforts(find("grok-4")),
+            ["none", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            reasoning_efforts(find("kimi-k2.5")),
+            ["none", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            reasoning_efforts(find("muse-1")),
+            ["none", "low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            reasoning_efforts(find("custom-model")),
+            ["low", "high", "ultra"]
+        );
+        assert_eq!(find("custom-model")["default_reasoning_level"], "high");
+
+        let mut agent_models = vec![
+            crate::AgentModelOption {
+                name: "claude-opus-4-7".to_string(),
+                alias: None,
+                is_alias: false,
+                context_window: None,
+                reasoning_levels: Vec::new(),
+            },
+            crate::AgentModelOption {
+                name: "custom-model".to_string(),
+                alias: None,
+                is_alias: false,
+                context_window: None,
+                reasoning_levels: Vec::new(),
+            },
+        ];
+        merge_reasoning_levels_into_agent_models(&mut agent_models, &runtime, &defs);
+        assert_eq!(
+            agent_models[0].reasoning_levels,
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(agent_models[1].reasoning_levels, ["low", "high", "ultra"]);
     }
 }

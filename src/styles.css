@@ -3878,6 +3878,42 @@ textarea:focus-visible {
   font-size: var(--font-size-meta);
 }
 
+.thinking-level-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.thinking-level-preset {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--theme-d5d2cb);
+  border-radius: 999px;
+  background: var(--theme-fff);
+  color: var(--theme-5f5a53);
+  font-size: var(--font-size-meta);
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.thinking-level-preset:hover:not(:disabled) {
+  border-color: var(--theme-9ca9df);
+  color: var(--theme-344ca1);
+}
+
+.thinking-level-preset.active {
+  border-color: var(--theme-9ca9df);
+  background: var(--theme-eef1ff);
+  color: var(--theme-344ca1);
+  font-weight: 700;
+}
+
+.thinking-level-preset:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
 .thinking-level-entry {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -4327,8 +4363,8 @@ textarea:focus-visible {
 
 .thinking-effort-options {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 5px;
 }
 
 .thinking-effort-options button {
@@ -5698,7 +5734,7 @@ textarea:focus-visible {
 
 .agent-claude-code-runtime-settings {
   display: grid;
-  grid-template-columns: minmax(180px, 1fr) minmax(180px, 1fr) minmax(240px, 1.2fr);
+  grid-template-columns: repeat(2, minmax(180px, 1fr));
   gap: 12px;
   padding: 12px;
   border: 1px solid var(--theme-e3e1db);
@@ -5706,7 +5742,8 @@ textarea:focus-visible {
   background: var(--theme-faf9f5);
 }
 
-.agent-claude-code-number-field {
+.agent-claude-code-number-field,
+.agent-claude-code-effort-field {
   display: grid;
   align-content: start;
   gap: 6px;
@@ -5716,6 +5753,7 @@ textarea:focus-visible {
 }
 
 .agent-claude-code-number-field > input,
+.agent-claude-code-effort-field > select,
 .agent-claude-code-percent-input input {
   width: 100%;
   min-width: 0;
@@ -5729,18 +5767,21 @@ textarea:focus-visible {
 }
 
 .agent-claude-code-number-field > input:focus,
+.agent-claude-code-effort-field > select:focus,
 .agent-claude-code-percent-input input:focus {
   border-color: var(--theme-8069ad);
   outline: 2px solid rgba(128, 105, 173, 0.14);
 }
 
 .agent-claude-code-number-field > input:disabled,
+.agent-claude-code-effort-field > select:disabled,
 .agent-claude-code-percent-input input:disabled {
   cursor: not-allowed;
   opacity: 0.62;
 }
 
 .agent-claude-code-number-field small,
+.agent-claude-code-effort-field small,
 .agent-claude-code-disable-compact small {
   color: var(--theme-817b72);
   font-size: var(--font-size-caption);
@@ -5909,6 +5950,20 @@ textarea:focus-visible {
 .agent-model-hint {
   line-height: var(--line-height-body);
   overflow-wrap: anywhere;
+}
+
+.agent-model-efforts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-top: 2px;
+}
+
+.agent-model-efforts-label {
+  color: var(--theme-817b72);
+  font-size: var(--font-size-caption);
+  font-weight: 600;
 }
 
 .agent-model-picker {
@@ -7291,10 +7346,6 @@ textarea:focus-visible {
 @container agent-panel (max-width: 760px) {
   .agent-claude-code-runtime-settings {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .agent-claude-code-disable-compact {
-    grid-column: 1 / -1;
   }
 
   .agent-claude-desktop-mapping-grid {

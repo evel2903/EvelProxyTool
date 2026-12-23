@@ -652,6 +652,7 @@ pub(crate) fn fresh_agent_contents(
         alias: None,
         is_alias: false,
         context_window: Some(200_000),
+        reasoning_levels: Vec::new(),
     }];
     fresh_agent_contents_with_oauth(
         client,
@@ -1604,6 +1605,7 @@ pub(crate) fn reset_agent_configuration_to_default(
             alias: None,
             is_alias: false,
             context_window: Some(200_000),
+            reasoning_levels: Vec::new(),
         }],
         codex_catalog,
         oauth_configuration: false,

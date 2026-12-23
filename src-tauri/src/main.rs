@@ -86,7 +86,7 @@ const APP_UPDATE_MANIFEST_NAME: &str = "portable-update-windows.json";
 const APP_UPDATE_MANIFEST_NAME: &str = "portable-update-linux.json";
 #[cfg(target_os = "macos")]
 const APP_UPDATE_MANIFEST_NAME: &str = "portable-update-darwin.json";
-const CODEX_MODEL_CATALOG_URL: &str = "https://raw.githubusercontent.com/router-for-me/EvelProxyTool/main/src-tauri/resources/codex_models/model-catalog.json";
+const CODEX_MODEL_CATALOG_URL: &str = "https://raw.githubusercontent.com/evel2903/EvelProxyTool/main/src-tauri/resources/codex_models/model-catalog.json";
 const CODEX_MODEL_CATALOG_OVERRIDE_DIR: &str = "codex_models";
 const CODEX_MODEL_CATALOG_SOURCE_FILE: &str = "model-catalog.json";
 const MAX_CODEX_MODEL_CATALOG_BYTES: usize = 4 * 1024 * 1024;
@@ -820,6 +820,8 @@ struct AgentModelOption {
     is_alias: bool,
     #[serde(default)]
     context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reasoning_levels: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -840,6 +842,8 @@ struct ClaudeDesktopModelMappings {
     auto_compact_pct: u8,
     #[serde(default)]
     disable_auto_compact: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort_level: Option<String>,
 }
 
 fn default_claude_code_max_context_tokens() -> u64 {
@@ -862,6 +866,7 @@ impl ClaudeDesktopModelMappings {
             max_context_tokens: default_claude_code_max_context_tokens(),
             auto_compact_pct: default_claude_auto_compact_pct(),
             disable_auto_compact: false,
+            effort_level: None,
         }
     }
 }
@@ -905,11 +910,15 @@ struct ThinkingAliasSource {
     provider: String,
     kind: String,
     protocol: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    supported_efforts: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ThinkingAliasSourceLocation {
-    CodexOauth,
+    OauthChannel {
+        channel: String,
+    },
     ConfigModel {
         section: &'static str,
         provider_index: usize,

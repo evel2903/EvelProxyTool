@@ -498,7 +498,11 @@ pub(crate) fn build_claude_agent_config(
     let max_context_tokens = mappings.max_context_tokens;
     let model_settings = claude_code_model_settings(&mappings);
     let subagent_model = model_settings.haiku.clone();
-    let effort_level = claude_code_model_effort_level(models, &mappings.sonnet)?;
+    let effort_level = mappings
+        .effort_level
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .or(claude_code_model_effort_level(models, &mappings.sonnet)?);
     let env = ensure_json_object_entry(root, "env");
     env.remove("ANTHROPIC_API_KEY");
     env.remove("CLAUDE_CODE_EFFORT_LEVEL");
@@ -631,6 +635,7 @@ pub(crate) fn ordered_agent_models(
             alias: None,
             is_alias: false,
             context_window: None,
+            reasoning_levels: Vec::new(),
         });
     }
     for model in models {
@@ -2496,6 +2501,7 @@ pub(crate) fn build_codex_agent_config_with_oauth(
     } else {
         provider.remove("requires_openai_auth");
     }
+    set_codex_table_item(provider, "supports_standalone_web_search", value(true));
     let rendered = document.to_string();
     toml::from_str::<toml::Value>(&rendered)
         .map_err(|error| format!("Failed to validate Codex config: {error}"))?;
@@ -2503,12 +2509,13 @@ pub(crate) fn build_codex_agent_config_with_oauth(
 }
 
 const CODEX_MANAGED_ROOT_KEYS: [&str; 3] = ["model_provider", "model", "model_catalog_json"];
-const CODEX_MANAGED_PROVIDER_KEYS: [&str; 5] = [
+const CODEX_MANAGED_PROVIDER_KEYS: [&str; 6] = [
     "name",
     "base_url",
     "wire_api",
     "experimental_bearer_token",
     "requires_openai_auth",
+    "supports_standalone_web_search",
 ];
 
 pub(crate) fn set_codex_table_item(
